@@ -1,0 +1,12 @@
+[Unit]
+Description=ATM-S0 socket, role check
+
+[Socket]
+ListenStream=/run/atm/check.sock
+SocketUser=atm-orch
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0755
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes

@@ -1,0 +1,465 @@
+{
+ "X0": {
+  "format": "sha1",
+  "items": [],
+  "want": "ex2"
+ },
+ "X1": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "2e656e762e6578616d706c65",
+    "mode": "100644",
+    "content_hex": "413d310a",
+    "reason": "HIDDEN_ENV"
+   }
+  ],
+  "want": "ex2"
+ },
+ "X2": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "2e656e762e6578616d706c65",
+    "mode": "100644",
+    "content_hex": "413d320a",
+    "reason": "HIDDEN_ENV"
+   }
+  ],
+  "want": "ex2"
+ },
+ "W1": {
+  "format": "sha1",
+  "items": []
+ },
+ "W2": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "612e747874",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "W3": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "612e747874",
+    "mode": "100644",
+    "content_hex": ""
+   },
+   {
+    "path_hex": "2e656e762e6578616d706c65",
+    "mode": "100644",
+    "content_hex": "413d310a",
+    "reason": "HIDDEN_ENV"
+   }
+  ]
+ },
+ "W4": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "612e747874",
+    "mode": "100644",
+    "content_hex": ""
+   },
+   {
+    "path_hex": "2e656e762e6578616d706c65",
+    "mode": "100644",
+    "content_hex": "413d320a",
+    "reason": "HIDDEN_ENV"
+   }
+  ]
+ },
+ "W5": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "612e747874",
+    "mode": "100644",
+    "content_hex": ""
+   },
+   {
+    "path_hex": "2e656e762e6578616d706c65",
+    "mode": "100644",
+    "content_hex": "413d310a"
+   }
+  ]
+ },
+ "W6": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "612e747874",
+    "mode": "100644",
+    "content_hex": ""
+   },
+   {
+    "path_hex": "2e656e762e6578616d706c65",
+    "mode": "100644",
+    "content_hex": "413d320a"
+   }
+  ]
+ },
+ "W7": {
+  "format": "sha256",
+  "items": [
+   {
+    "path_hex": "612e747874",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "W8": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "524541444d452e6d64",
+    "mode": "100644",
+    "content_hex": "68656c6c6f0a"
+   },
+   {
+    "path_hex": "6120622e747874",
+    "mode": "100644",
+    "content_hex": "78"
+   },
+   {
+    "path_hex": "612d622e747874",
+    "mode": "100644",
+    "content_hex": "32"
+   },
+   {
+    "path_hex": "612e747874",
+    "mode": "100644",
+    "content_hex": ""
+   },
+   {
+    "path_hex": "612f622e747874",
+    "mode": "100644",
+    "content_hex": "31"
+   },
+   {
+    "path_hex": "62696e2f646174612e62696e",
+    "mode": "100644",
+    "content_hex": "00ff0d0a"
+   },
+   {
+    "path_hex": "72756e2e7368",
+    "mode": "100755",
+    "content_hex": "23212f62696e2f73680a"
+   },
+   {
+    "path_hex": "d0bfd0b0d0bfd0bad0b02fd184d0b0d0b9d0bb2e747874",
+    "mode": "100644",
+    "content_hex": "d09fd180d0b8d0b2d0b5d1820a"
+   }
+  ]
+ },
+ "W9a": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "742e747874",
+    "mode": "100644",
+    "content_hex": "610a"
+   }
+  ]
+ },
+ "W9b": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "742e747874",
+    "mode": "100644",
+    "content_hex": "610d0a"
+   }
+  ]
+ },
+ "W10": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "742e747874",
+    "mode": "100755",
+    "content_hex": "610a"
+   }
+  ]
+ },
+ "отказ: регистр": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "412e747874",
+    "mode": "100644",
+    "content_hex": ""
+   },
+   {
+    "path_hex": "612e747874",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: регистр каталогов": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "4469722f78",
+    "mode": "100644",
+    "content_hex": ""
+   },
+   {
+    "path_hex": "6469722f79",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: скрытый регистр": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "2e454e562e6578616d706c65",
+    "mode": "100644",
+    "content_hex": ""
+   },
+   {
+    "path_hex": "2e656e762e6578616d706c65",
+    "mode": "100644",
+    "content_hex": "413d310a",
+    "reason": "HIDDEN_ENV"
+   }
+  ]
+ },
+ "отказ: не NFC": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "d0b8cc862e747874",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: NUL.txt": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "4e554c2e747874",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: com1": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "636f6d31",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: LPT¹.log": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "4c5054c2b92e6c6f67",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: a.": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "612e",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: a пробел": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "6120",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: ../x": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "2e2e2f78",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: /x": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "2f78",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: a//b": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "612f2f62",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: C:/x": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "433a2f78",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: a\\b": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "615c62",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: a:b": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "613a62",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: .GIT": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "2e4749542f636f6e666967",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: GIT~1": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "4749547e312f636f6e666967",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: режим 120000": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "6c",
+    "mode": "120000",
+    "content_hex": "78"
+   }
+  ]
+ },
+ "отказ: режим 160000": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "73",
+    "mode": "160000",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: чужой OID": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "612e747874",
+    "mode": "100644",
+    "content_hex": "31",
+    "oid": "0000000000000000000000000000000000000000"
+   }
+  ]
+ },
+ "отказ: длина OID": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "612e747874",
+    "mode": "100644",
+    "content_hex": "31",
+    "oid": "0000000000000000000000000000000000000000000000000000000000000000"
+   }
+  ]
+ },
+ "отказ: не UTF-8": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "fffe",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: не назначен в 15.0": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "f0aeafb02e747874",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: файл и каталог": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "61",
+    "mode": "100644",
+    "content_hex": ""
+   },
+   {
+    "path_hex": "612f62",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ },
+ "отказ: невидимый": {
+  "format": "sha1",
+  "items": [
+   {
+    "path_hex": "61e2808b62",
+    "mode": "100644",
+    "content_hex": ""
+   }
+  ]
+ }
+}

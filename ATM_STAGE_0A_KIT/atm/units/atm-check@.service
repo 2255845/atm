@@ -1,0 +1,42 @@
+[Unit]
+Description=ATM-S0 harmless runner, role check
+
+[Service]
+User=atm-check
+Group=atm-check
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+ExecStart=/usr/bin/python3 -I -B /opt/atm-s0/runner.py check
+KillMode=control-group
+TimeoutStopSec=15
+RuntimeMaxSec=1200
+UMask=0077
+BindReadOnlyPaths=/opt/atm-s0 /srv/atm/frozen /srv/atm/env
+ReadWritePaths=/tmp
+CPUQuota=200%
+MemoryMax=4G
+MemorySwapMax=0
+TasksMax=512
+LimitFSIZE=1G
+# --- protective ---
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateIPC=yes
+KeyringMode=private
+ProtectSystem=strict
+ProtectHome=tmpfs
+ProtectProc=invisible
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+InaccessiblePaths=-/dev/shm
+TemporaryFileSystem=/srv:ro /var:ro /mnt:ro /run:ro /opt:ro /tmp:rw,nosuid,nodev,size=2G,mode=1777
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+SystemCallFilter=@system-service
+ProcSubset=pid
+PrivateUsers=yes

@@ -1,0 +1,35 @@
+[Unit]
+Description=ATM-S0 harmless runner, role codex
+
+[Service]
+User=atm-codex
+Group=atm-codex
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+ExecStart=/usr/bin/python3 -I -B /opt/atm-s0/runner.py codex
+KillMode=control-group
+TimeoutStopSec=15
+RuntimeMaxSec=1200
+UMask=0077
+BindReadOnlyPaths=/opt/atm-s0 /srv/atm/frozen /srv/atm/regs /home/atm-codex
+ReadWritePaths=/tmp
+# --- protective ---
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateIPC=yes
+KeyringMode=private
+ProtectSystem=strict
+ProtectHome=tmpfs
+ProtectProc=invisible
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+InaccessiblePaths=-/dev/shm
+TemporaryFileSystem=/srv:ro /var:ro /mnt:ro /run:ro /opt:ro /tmp:rw,nosuid,nodev,size=512M,mode=1777
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=user mnt pid net
+SystemCallFilter=@system-service @mount
