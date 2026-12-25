@@ -20,18 +20,20 @@
 
 | Документ | Версия | SHA-256 | Статус |
 |---|---|---|---|
-| `AI_TEAM_MANAGER_ARCHITECTURE_v0.3.8.md` | 0.3.8 | `170195ab4cb8b2361bfc39b0cc4fbd15459045e226f4cd30728c6026128cd794` | Предложена; при утверждении заменит v0.3.7 |
-| `AI_TEAM_MANAGER_v0.3.8_CHANGELOG.md` | v0.3.8 | `69caa08d369ffea464b3d17b9bc62a74c09b9e0b6fc5e6afe1bde3be996fc012` | Предложен вместе с архитектурой v0.3.8 |
-| `ATM_STARTUP_CHECKLIST.md` | 1.1 | `219fa1cbb2137b05bf5438e57534025db95caef75b5561d2d1b4c7dc507e26f2` | Предложен; прежняя версия 1.0 сохранена в резервной копии |
+| `AI_TEAM_MANAGER_ARCHITECTURE_v0.3.9.md` | 0.3.9 | `c3cc8a07358d26908c4131ad779abc2afab85b3241dd35e6474616e04d418140` | Предложена; при утверждении заменит v0.3.7 |
+| `AI_TEAM_MANAGER_v0.3.9_CHANGELOG.md` | v0.3.9 | `e386eace9b2111d4bb13b170dca7ae8875d8bb97c9e1209fc9ff6ac3efc59ffa` | Предложен вместе с архитектурой v0.3.9 |
+| `ATM_STARTUP_CHECKLIST.md` | 1.2 | `36ac60d782a472db35895136cf3d97b78369d87e97a624d8ca99b9f4cd662b7d` | Предложен; версии 1.0 и 1.1 сохранены в резервных копиях |
+| `AI_TEAM_MANAGER_ARCHITECTURE_v0.3.8.md` | 0.3.8 | `170195ab4cb8b2361bfc39b0cc4fbd15459045e226f4cd30728c6026128cd794` | Не утверждалась; предложение заменено редакцией v0.3.9, файл сохранён без изменений |
+| `AI_TEAM_MANAGER_v0.3.8_CHANGELOG.md` | v0.3.8 | `69caa08d369ffea464b3d17b9bc62a74c09b9e0b6fc5e6afe1bde3be996fc012` | Не утверждался; описывает изменения, вошедшие в v0.3.9, файл сохранён без изменений |
 
 ## 1Б. Вспомогательные документы
 
 | Документ | SHA-256 | Назначение |
 |---|---|---|
-| `AI_TEAM_MANAGER_SECTION_STATUS.md` | `11abbf052e2b23f1d83afa2534789533622af3a8ab3cb976b9116e09b61333c8` | статусы разделов v0.3.7 и изменений v0.3.8 |
-| `AI_TEAM_MANAGER_v0.3.2_OPEN_QUESTIONS.md` | `ff88f3a6f6dfecdfdc53c0ed89e6217ddc0918f0a714f6fb65a0bac10b726ecb` | реестр вопросов; открыты О14–О16 |
+| `AI_TEAM_MANAGER_SECTION_STATUS.md` | `1b52ad31e0966834eb771c6fb3f54b8ec083795278aa8f250d6d31ad00463dd5` | статусы разделов v0.3.7 и изменений v0.3.9 |
+| `AI_TEAM_MANAGER_v0.3.2_OPEN_QUESTIONS.md` | `324da9e399d031d9832616e7636a3b6c93f552e65a9f8cebdfb7a9df21559851` | реестр вопросов; О14–О17 ждут решения владельца |
 
-Этот реестр не содержит собственного хеша. Changelog v0.3.2–v0.3.6 в корне – история изменений.
+`AI_TEAM_MANAGER_v0.3.9_REPORT.md` – отчёт владельцу; хеш этого реестра указан в нём. Собственный хеш реестр не содержит. Changelog v0.3.2–v0.3.6 в корне – история изменений.
 
 ## 1В. Исторические материалы
 
@@ -39,8 +41,15 @@
 
 - `_archive/`: архитектуры v0.1 (`AI_TEAM_MANAGER_ARCHITECTURE.md`), v0.2, v0.3 и v0.3.1, changelog и вопросы v0.3.1;
 - `_proposals/`: предложения и поручения прошлых редакций;
-- `_backup/`: резервные копии; копия перед подготовкой v0.3.8 – `_backup/2026-12-25_before_v0.3.8/`;
+- `_backup/`: резервные копии; перед подготовкой v0.3.8 – `_backup/2026-12-25_before_v0.3.8/`, перед подготовкой v0.3.9 – `_backup/2026-12-25_before_v0.3.9/`;
 - отчёты и ревью от 24.12.2026 в корне (`CODEX_…REVIEW…`, `FINAL_TEAM_REPORT…`, `REPORT-…`): в комплект ATM не входят.
+
+## 1Г. Чем подтверждены копии и заключения
+
+- Копии `before_v0.3.8` и `before_v0.3.9` содержат `SHA256SUMS.txt`; сверка выполнена, хеши совпали.
+- Восемь копий от 25.12.2026 не содержат списка хешей: `before_event-ledger-exception`, `before_first-atm-setup-guards`, `before_full-review-package`, `before_owner-approved-documentary-fixes`, `before_owner-approved-recovery-review`, `before_readme_reapproval`, `before_trust-commit-final-handshake`, `before_trust-commit-protocol`. Файлы в них есть, но сверка с оригиналами на момент копирования в комплекте не подтверждена.
+- Согласие Codex с архитектурой v0.3.7 указано со слов владельца. Файла с заключением Codex по ATM в комплекте нет. Файлы `CODEX_…REVIEW…` в корне к ATM не относятся.
+- v0.3.8 и v0.3.9 независимого ревью Codex, подтверждённого в комплекте, не имеют.
 
 ## 2. Контрольные суммы
 
