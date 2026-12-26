@@ -23,7 +23,7 @@ From the `prototype` folder in PowerShell, with a clearly synthetic database in 
 python -B -m atm_proto.gui "$env:TEMP\atm-synthetic-demo.db"
 ```
 
-If that file does not exist, it is created. Without a path, the window opens no database until you choose **Open database** or **New database**. A file that is not an ATM prototype database, or is a damaged or incomplete one, is refused and the current database stays open. An existing file is never replaced or repaired.
+If that file does not exist, it is created. Without a path, the window opens no database until you choose **Open database** or **New database**. A file that is not an ATM prototype database, or is a damaged or incomplete one, is refused and the current database stays open. An existing file is never replaced or repaired. The whole event history is checked against the rules below and against each task. This finds contradictions, not a careful consistent forgery. If the computer's clock was set back between two events of a task, the file is refused as well.
 
 1. Create a task and assign it to the Claude or Codex emulator. Creating a task does not dispatch it.
 2. Record a **simulated** quota observation for that emulator.

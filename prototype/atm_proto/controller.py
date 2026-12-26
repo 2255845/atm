@@ -1,6 +1,5 @@
 """What the window does, without any window code. All rules stay in Store and Orchestrator."""
 import json
-import sqlite3
 from datetime import datetime, timedelta, timezone
 from math import ceil
 from pathlib import Path
@@ -8,7 +7,8 @@ from pathlib import Path
 from .emulators import ClaudeEmulator, CodexEmulator
 from .models import TRANSITIONS, Availability, Event, Quota, Role, Status, Task
 from .orchestrator import Orchestrator
-from .store import SCHEMA, Store
+from .store import Store
+from .validation import validate
 
 
 def short_time(text: str) -> str:
@@ -46,36 +46,6 @@ def details_text(task: Task, events: list[Event]) -> str:
         if event.details:
             lines.append(f"    {json.dumps(event.details, ensure_ascii=False)}")
     return "\n".join(lines)
-
-
-def schema(db: sqlite3.Connection) -> set[tuple[str, ...]]:
-    return {tuple(row) for row in db.execute(
-        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'")}
-
-
-def validate(store: Store) -> None:
-    """Read everything the window needs, without changing the file: exact schema, every task and its history."""
-    reference = sqlite3.connect(":memory:")
-    try:
-        for statement in SCHEMA:
-            reference.execute(statement)
-        expected = schema(reference)
-    finally:
-        reference.close()
-    store._db.execute("BEGIN")  # one consistent snapshot; nothing is written
-    try:
-        if schema(store._db) != expected:
-            raise ValueError("the schema or the event protection is not the expected one")
-        for task in store.tasks():
-            events = store.events(task.id)
-            if not events or events[-1].to_status is not task.status:
-                raise ValueError(f"the event history does not match task {task.id}")
-            details_text(task, events)
-    except (ValueError, TypeError, AttributeError) as error:
-        raise ValueError(f"damaged or incomplete ATM prototype database: {describe(error)}") from error
-    finally:
-        if store._db.in_transaction:
-            store._db.execute("ROLLBACK")
 
 
 class Controller:

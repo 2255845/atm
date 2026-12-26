@@ -1,0 +1,120 @@
+"""Read-only check of a whole database before the window switches to it. It never repairs anything.
+
+It accepts only what Store and Orchestrator can write. It finds contradictions, not a careful consistent forgery.
+"""
+import json
+import sqlite3
+import uuid
+from datetime import datetime
+
+from .models import (TRANSITIONS, Availability, EmulatorResult, Event, InvalidResult, PauseReason, Quota, Status, Task,
+                     utc_text)
+from .orchestrator import BLOCKS
+from .store import SCHEMA, Store
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def schema(db: sqlite3.Connection) -> set[tuple[str, ...]]:
+    return {tuple(row) for row in db.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'")}
+
+
+def validate(store: Store) -> None:
+    """Check the exact schema, every task and every event."""
+    reference = sqlite3.connect(":memory:")
+    try:
+        for statement in SCHEMA:
+            reference.execute(statement)
+        expected = schema(reference)
+    finally:
+        reference.close()
+    db = store._db
+    db.execute("BEGIN")  # one consistent snapshot; nothing is written
+    try:
+        require(schema(db) == expected, "the schema or the event protection is not the expected one")
+        problem = db.execute("PRAGMA integrity_check(1)").fetchone()[0]
+        require(problem == "ok", problem)
+        # Every event is numbered in the transaction that writes it, so the numbers have no gaps.
+        # Store reads an empty from_status as "none", so it is excluded here.
+        last = db.execute("SELECT max(seq) FROM sqlite_sequence WHERE name = 'events'").fetchone()[0] or 0
+        numbers = [row[0] for row in db.execute(
+            "SELECT id FROM events WHERE typeof(details) = 'text' AND length(from_status) IS NOT 0 ORDER BY id")]
+        require(numbers == list(range(1, last + 1)), "the event history has missing or unreadable rows")
+        checked = 0
+        for task in store.tasks():
+            events = store.events(task.id)
+            check_task(task, events)
+            checked += len(events)
+        require(checked == last, "some events belong to no task")
+    except (ValueError, TypeError, AttributeError, LookupError, OverflowError, RecursionError, InvalidResult) as error:
+        raise ValueError(f"damaged or incomplete ATM prototype database: {type(error).__name__}: {error}") from error
+    finally:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+
+
+def check_task(task: Task, events: list[Event]) -> None:
+    require(str(uuid.UUID(task.id)) == task.id, "a task ID is not a canonical UUID")
+    require(isinstance(task.title, str) and task.title.strip() != "" and isinstance(task.description, str),
+            f"wrong task fields in {task.id}")
+    require(bool(events), f"task {task.id} has no events")
+    previous = None
+    for event in events:
+        where = f"event {event.id} of task {task.id}"
+        if previous is None:
+            follows = event.from_status is None and event.to_status is Status.QUEUED
+        else:
+            follows = event.from_status is previous.to_status and event.to_status in TRANSITIONS[previous.to_status]
+        require(follows, f"{where} does not follow from the one before it")
+        require(utc_text(datetime.fromisoformat(event.at)) == event.at and (not previous or previous.at <= event.at),
+                f"wrong or unordered times: {where}")
+        require(isinstance(event.details, dict), f"the details are not a JSON object: {where}")
+        require(details_match(task, event, previous), f"unexpected details: {where}")
+        json.dumps(event.details, ensure_ascii=False).encode()  # must be displayable
+        previous = event
+    require(task.status is previous.to_status, f"the status of task {task.id} differs from its event history")
+    require((task.created_at, task.updated_at) == (events[0].at, previous.at),
+            f"the times of task {task.id} differ from its event history")
+    require(task.pause_reason is (PauseReason(previous.details["reason"]) if task.status is Status.PAUSED else None),
+            f"the pause reason of task {task.id} differs from its event history")
+
+
+def details_match(task: Task, event: Event, previous: Event | None) -> bool:
+    """Completed and failed end a history, so their payload must equal the task's own result or error."""
+    details = event.details
+    match event.to_status:
+        case Status.QUEUED:
+            return details == ({} if previous else {"role": task.role.value})
+        case Status.CANCELLED:
+            return details == {}
+        case Status.RUNNING:
+            check_dispatch(task, details, None)
+            return True
+        case Status.PAUSED:
+            reason = PauseReason(details["reason"])
+            if "quota" in details:  # paused by a blocked dispatch, not by a caller
+                check_dispatch(task, {key: value for key, value in details.items() if key != "reason"}, reason)
+                return previous.to_status is Status.QUEUED
+            return True
+        case Status.COMPLETED:
+            EmulatorResult(True, task.result).check()
+            return type(details.get("run")) is int and details == {"run": previous.id, "result": task.result}
+        case Status.FAILED:
+            EmulatorResult(False, task.error).check()
+            return type(details.get("run")) is int and details == {"run": previous.id, "error": task.error}
+    return False
+
+
+def check_dispatch(task: Task, details: dict[str, object], block: PauseReason | None) -> None:
+    """The recorded agent and quota observation must be the ones that lead Orchestrator.dispatch to this outcome."""
+    seen = details["quota"]
+    reset = seen["reset_at"]
+    quota = Quota(Availability(seen["availability"]), datetime.fromisoformat(seen["observed_at"]), seen["source"],
+                  seen["detail"], None if reset is None else datetime.fromisoformat(reset), seen["reset_is_reliable"])
+    require(details == {"agent": task.role.value, "emulated": True, "quota": quota.as_dict()}
+            and details["emulated"] is True and BLOCKS[quota.availability] is block,
+            f"the recorded dispatch of task {task.id} contradicts its outcome")
