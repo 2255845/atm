@@ -1,7 +1,7 @@
 # ATM — реестр документов
 
 **Дата фиксации:** 26.12.2026  
-**Состояние реестра:** `ATM-REG-2026-12-26-7`  
+**Состояние реестра:** `ATM-REG-2026-12-26-8`  
 **Назначение:** идентификация утверждённых, предложенных и исторических документов ATM, отчётов агентов и их контрольных сумм.  
 **Граница:** реестр не разрешает этап 0, установку компонентов, запуск агентов, реализацию, commit, push или deploy.
 
@@ -33,9 +33,9 @@
 
 | Документ | SHA-256 | Статус |
 |---|---|---|
-| `AI_TEAM_MANAGER_ARCHITECTURE_v0.3.11_PROPOSAL.md` | `d526632ef00eab2afbd40e59bda7a04e9d537057f904cca23c42378e1b8c8f2f` | предложение v0.3.11; ожидает независимого ревью и решений Т1–Т6 |
-| `AI_TEAM_MANAGER_v0.3.11_CHANGELOG.md` | `ce5fda8355330f3e8c843ef997ddd9e234b93472b90e5236e645d6dcfeab25e5` | изменения v0.3.11 относительно v0.3.10 |
-| `ATM_V0.3.11_IMPLEMENTATION_PLAN.md` | `a5a5ffffa393abbb096deaf7212e142da2be0802c26649ebbd3f24f0cbdc7aa8` | план реализации и критерии PASS; не утверждён, не начат |
+| `AI_TEAM_MANAGER_ARCHITECTURE_v0.3.11_PROPOSAL.md` | `0fd80402928086a079e95c7c788cf19fe20d596ef71398a444b507ae496528e1` | предложение v0.3.11, исправлено по R24; ожидает повторного ревью и решений Т1, Т2, Т6 |
+| `AI_TEAM_MANAGER_v0.3.11_CHANGELOG.md` | `855f23aef4620646adae4e7731a72893f2e08e4c5c58f17b83567322f01806ed` | изменения v0.3.11 относительно v0.3.10 |
+| `ATM_V0.3.11_IMPLEMENTATION_PLAN.md` | `54662453d5e9fea90fcba7f3669f58c3c80652d7c684459b1a51fdf194b7912b` | план реализации и критерии PASS; не утверждён, не начат |
 | `AI_TEAM_MANAGER_v0.3.11_H1_PROPOSAL.md` | `ba302a3fca6a9d4b21138e52fc10f94e1ed07eb15a2a0dd654235b07d4cb989f` | первое предложение (R21); R22: CHANGES REQUIRED; **заменено разделом 19 v0.3.11**, история |
 
 Наличие файла в репозитории GitHub не означает его утверждения.
@@ -46,10 +46,10 @@
 |---|---|---|
 | `AI_TEAM_MANAGER_SECTION_STATUS.md` | `1699cb5a55c6cfb1fb5c1fa377e28284f36c443d4c26505637ec248e6c33caf5` | статусы разделов v0.3.10 и её изменений относительно v0.3.7 |
 | `AI_TEAM_MANAGER_v0.3.2_OPEN_QUESTIONS.md` | `018d3c941e1db05351cfef93df4af182a2dd251e030a412dcc45a4dfe04d4bb8` | реестр вопросов; О14–О17 решены; указаны открытые Т1–Т6 |
-| `ATM_STAGE_0A_EXECUTION_PLAN.md` | `b6c5f3ab78c95d44ed2aa23bf3dcfb047829538ad10d55492caf37dd5bdea94a` | план этапа 0А, редакция 6; запуск закрыт |
+| `ATM_STAGE_0A_EXECUTION_PLAN.md` | `cbfaf9657e7ce355b5e025701de90937dd666eeea91cee4fe51c74217abb11ed` | план этапа 0А, редакция 7; запуск закрыт |
 | `ATM_STAGE_0A_KIT/MANIFEST.sha256` | `3791dce49033c2c2c4817b7d59158266034e931241bfc2ba82b0a72e6a119d93` | опись комплекта К10; запуск закрыт |
 | `ATM_STAGE_0A_BOOTSTRAP.ps1` | `394cc93a0301e87cfbe5e582f8dae8df1ff6b7c3d6f8f1e9ef6cb80b5c985f08` | внешняя сверка комплекта |
-| `ATM_STAGE_0A_KIT_REPORT.md` | `55a0f3e0e8af1b68c954838871bb75c81f34c74b2a4fc101a1a1e12cc8ca8026` | состав и состояние комплекта |
+| `ATM_STAGE_0A_KIT_REPORT.md` | `fab69274e8dcbef677696734f3d04f815ad5e313c3ea4274d51c6f54649342ad` | состав и состояние комплекта |
 | `ATM_ORCHESTRATOR_NETWORK_ANALYSIS.md` | `7a09da8e4b3645ffa7c2608feb4be7303b2ff31a7206d01eb7db0f06253852dc` | анализ сети оркестратора, С5 не решён |
 
 Собственный хеш реестр не содержит; он записан в `ATM_DOCUMENT_REGISTER.sha256` (раздел 2).
@@ -74,7 +74,7 @@
 
 - `_archive/`: архитектуры v0.1 (`AI_TEAM_MANAGER_ARCHITECTURE.md`), v0.2, v0.3 и v0.3.1, changelog и вопросы v0.3.1;
 - `_proposals/`: предложения и поручения прошлых редакций;
-- `_backup/`: резервные копии; перед подготовкой v0.3.8 – `_backup/2026-12-25_before_v0.3.8/`, перед подготовкой v0.3.9 – `_backup/2026-12-25_before_v0.3.9/`, перед подготовкой v0.3.10 – `_backup/2026-12-25_before_v0.3.10/`, перед оформлением утверждения v0.3.10 – `_backup/2026-12-25_before_v0.3.10_approval/`, перед синхронизацией статусов – `_backup/2026-12-25_before_status_sync/`, перед исправлением R7 – `_backup/2026-12-26_before_R7_fix/`, перед предложением v0.3.11 – `_backup/2026-12-26_before_v0.3.11/`.
+- `_backup/`: резервные копии; перед подготовкой v0.3.8 – `_backup/2026-12-25_before_v0.3.8/`, перед подготовкой v0.3.9 – `_backup/2026-12-25_before_v0.3.9/`, перед подготовкой v0.3.10 – `_backup/2026-12-25_before_v0.3.10/`, перед оформлением утверждения v0.3.10 – `_backup/2026-12-25_before_v0.3.10_approval/`, перед синхронизацией статусов – `_backup/2026-12-25_before_status_sync/`, перед исправлением R7 – `_backup/2026-12-26_before_R7_fix/`, перед предложением v0.3.11 – `_backup/2026-12-26_before_v0.3.11/`, перед исправлением R24 – `_backup/2026-12-26_before_R24_fix/`.
 
 ## 1Г. Отчёты агентов
 
@@ -99,6 +99,8 @@
 | `r22.md` | Codex | `499febc3d8207d798c1fbef568c14898983161c8f9daf5471c854df697329b3c` | заключение по первому предложению H1: CHANGES REQUIRED, H1.1–H1.5, M1–M3 |
 | `ATM_V0.3.11_R22_RESOLUTION_REPORT.md` | Claude Code | `35578c41c7419b8af5f952f225b824fcd21954227f042529c8132ee9c9ad7bc4` | отчёт по замечаниям R22; не решение владельца |
 | `r23.md` | Claude Code | `656505589d787e44a1f713e14d9b9519a85e2820181ce1289b3dd0276f09a32b` | краткий отчёт к предыдущему |
+| `r24.md` | Codex | `a0496a3bfc6a12e3d3fd0abe383cc8c5508e98ba000d430786eddd0a2c77a483` | заключение по v0.3.11: CHANGES REQUIRED, H1–H6, M1–M4; не решение владельца |
+| `r25.md` | Claude Code | `ab40a93b859f183763bef0d6e0432f103529638782d49f8e3632a6b37c3380d4` | отчёт по замечаниям R24; H1 и H5 не закрыты полностью; не решение владельца |
 | `CODEX_FINAL_REVIEW_LAYERO_2026-12-24.md` | Codex | `1f07631bac06a3a8a079ab7fec0b275001238890173278faeae1c321a6d6eb86` | отчёт от 24.12.2026, к ATM не относится |
 | `CODEX_REVIEW_2026-12-24.md` | Codex | `0a71e7e8027df48012f8dae05047c80c0961b9b04cf05dc809717caac8d56889` | отчёт от 24.12.2026, к ATM не относится |
 | `CODEX_REVIEW_LOCAL_FIXES_2026-12-24.md` | Codex | `9297c8ff9af72c3d030d0e416b6852c967f799b27bd0fcf30e06852d86b360eb` | отчёт от 24.12.2026, к ATM не относится |
