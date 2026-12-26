@@ -1,6 +1,7 @@
 """Read-only check of a whole database before the window switches to it. It never repairs anything.
 
 It accepts only what Store and Orchestrator can write. It finds contradictions, not a careful consistent forgery.
+Numbers in event details must be finite. Store.pause can write NaN or Infinity, but such a file is refused here.
 Times are compared as recorded, so it assumes that the computer's clock was not set back between related records.
 """
 import json
@@ -8,6 +9,7 @@ import sqlite3
 import uuid
 from contextlib import closing
 from datetime import datetime
+from math import isfinite
 
 from .models import (TRANSITIONS, Availability, EmulatorResult, Event, InvalidResult, PauseReason, Quota, Status, Task,
                      utc_text)
@@ -39,14 +41,21 @@ def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+def finite(text: str) -> float:
+    """Gets every JSON number with a fraction or exponent, and the non-standard NaN, Infinity and -Infinity."""
+    number = float(text)
+    require(isfinite(number), f"the event details contain a value that is not a finite number: {text[:40]}")
+    return number
+
+
 def read_events(db: sqlite3.Connection, task_id: str) -> list[Event]:
-    """Like Store.events, but strict: Store keeps the last of repeated keys and reads an empty status as none."""
+    """Like Store.events, but strict: Store accepts repeated keys, non-finite numbers and an empty status."""
     events = []
     for number, at, before, after, details in read(
             db, "SELECT id, at, from_status, to_status, details FROM events WHERE task_id = ? ORDER BY id", task_id):
         require(isinstance(details, str), f"the event history has missing or unreadable details: event {number}")
-        events.append(Event(number, task_id, at, None if before is None else Status(before), Status(after),
-                            json.loads(details, object_pairs_hook=unique_keys)))
+        values = json.loads(details, object_pairs_hook=unique_keys, parse_float=finite, parse_constant=finite)
+        events.append(Event(number, task_id, at, None if before is None else Status(before), Status(after), values))
     return events
 
 
@@ -103,7 +112,7 @@ def check_task(task: Task, events: list[Event]) -> None:
                 f"wrong or unordered times: {where}")
         require(isinstance(event.details, dict), f"the details are not a JSON object: {where}")
         require(details_match(task, event, previous), f"unexpected details: {where}")
-        json.dumps(event.details, ensure_ascii=False).encode()  # must be displayable
+        json.dumps(event.details, ensure_ascii=False, allow_nan=False).encode()  # must be displayable
         previous = event
     require(task.status is previous.to_status, f"the status of task {task.id} differs from its event history")
     require((task.created_at, task.updated_at) == (events[0].at, previous.at),

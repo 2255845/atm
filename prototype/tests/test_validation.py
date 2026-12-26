@@ -80,6 +80,11 @@ def details(path: str, value: str, event: int) -> str:
     return f"UPDATE events SET details = json_set(details, '$.{path}', json('{value}')) WHERE id = {event}"
 
 
+def note(raw: str) -> list[str]:
+    """Replace the note of the manual pause made by `requeued` with this raw JSON text."""
+    return [f"UPDATE events SET details = '{{\"reason\": \"OWNER\", \"note\": {raw}}}' WHERE id = 2"]
+
+
 # name: (how the database was made, what was changed afterwards, expected message)
 CASES: dict[str, tuple[Callable[[Store], None], list[str], str]] = {
     # The counterexamples from R55
@@ -187,6 +192,20 @@ CASES: dict[str, tuple[Callable[[Store], None], list[str], str]] = {
                                              "UPDATE tasks SET pause_reason = 'CONFIRMED_EXHAUSTED'"], "dispatch"),
     "dispatch evidence on an owner pause": (blocked, [details("reason", '"OWNER"', 2),
                                                       "UPDATE tasks SET pause_reason = 'OWNER'"], "dispatch"),
+    # R59-01: numbers that are not finite
+    "NaN": (requeued, note("NaN"), "not a finite number"),
+    "Infinity": (requeued, note("Infinity"), "not a finite number"),
+    "negative Infinity": (requeued, note("-Infinity"), "not a finite number"),
+    "overflow": (requeued, note("1e9999"), "not a finite number"),
+    "negative overflow": (requeued, note("-1e9999"), "not a finite number"),
+    "smallest overflow": (requeued, note("1.8e308"), "not a finite number"),
+    "NaN in arrays": (requeued, note("[1, [NaN]]"), "not a finite number"),
+    "Infinity in objects": (requeued, note('{"a": {"b": -Infinity}}'), "not a finite number"),
+    "overflow in an object in an array": (requeued, note('{"a": [0, {"b": 1e9999}]}'), "not a finite number"),
+    "negative overflow in an array in an object": (requeued, note('[{"a": [-1e9999]}]'), "not a finite number"),
+    "NaN written by Store.pause": (paused(PauseReason.OWNER, {"note": float("nan")}), [], "not a finite number"),
+    "infinite number in a quota": (completed, ["UPDATE events SET details = replace(details, '\"reset_at\": null', "
+                                               "'\"reset_at\": 1e9999') WHERE id = 2"], "not a finite number"),
 }
 
 SAME_TIME = "UPDATE events SET details = json_set(details, '$.quota.observed_at', at) WHERE id = 2"
@@ -202,6 +221,10 @@ ACCEPTED: dict[str, tuple[Callable[[Store], None], list[str]]] = {
     "owner note named quota": (paused(PauseReason.OWNER, {"quota": "owner note"}), []),
     "owner notes of any shape": (paused(PauseReason.OWNER, {"agent": None, "emulated": False, "x": [{"y": {}}]}), []),
     "interruption note": (paused(PauseReason.INTERRUPTED, {"agent": "gone"}), []),
+    "ordinary numbers": (requeued, note('[0, -7, -0.0, 1.5, 2.5e3, 1E+2, {"a": -1e-5}]')),
+    "largest and smallest floats": (requeued, note("[1.7976931348623157e308, -1.7976931348623157e308, 5e-324]")),
+    "integer larger than any float": (requeued, note("1" + "0" * 400)),
+    "names of numbers as text": (requeued, note('["NaN", "Infinity", "-Infinity", "1e9999"]')),
     # Cannot be told apart from damaged dispatch evidence that lost all three markers
     "manual pause with a quota reason": (paused(PauseReason.CONFIRMED_EXHAUSTED, {"note": "seen by owner"}), []),
 }

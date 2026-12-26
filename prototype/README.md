@@ -43,6 +43,8 @@ The whole event history is checked against the rules below and against each task
 - `Store.pause` accepts any reason and any notes and does not record who paused the task. A pause with a quota reason and no dispatch data is therefore accepted, although it may be a damaged dispatch record.
 - For the same reason, a manual pause is refused if its notes look like incomplete or contradictory dispatch data: with a quota reason, if they use any of the names `agent`, `emulated` or `quota`; with another reason, only if they use all three.
 
+**Numbers in event details must be finite.** A file with `NaN`, `Infinity`, `-Infinity` or a number too large for a float, such as `1e9999`, is refused, at any depth. `Store.pause` does not check this, so an older file with such a note can exist. It is not changed or repaired; what to do with it is the owner's decision.
+
 ## Rules
 
 | Status | Can become |
