@@ -144,6 +144,14 @@ def is_set(event: int) -> bool:
                                             wintypes.DWORD)(event, 0) == WAIT_OBJECT_0
 
 
+def change_event(function: str, name: str) -> bool:
+    try:
+        event = shared_event(name)
+    except OSError:
+        return False
+    return not event or bool(windows_function("kernel32", function, wintypes.BOOL, wintypes.HANDLE)(event))
+
+
 def continuous(role: str) -> bool:
     """Whether it is established that no limit of this role was lost before now. If not, nothing may be launched.
 
@@ -169,13 +177,10 @@ def latch(role: str, block: bool = False) -> bool:
     with _guard:
         if block:
             _latched.add(name)  # also blocks this process if Windows refuses
-            proof = shared_event(f"{RUN_NAME}-continuity-{role}")
-            if proof and not windows_function("kernel32", "ResetEvent", wintypes.BOOL, wintypes.HANDLE)(proof):
-                raise OSError("the shared proof could not be withdrawn")
-        event = shared_event(name)
-        if block and event and not windows_function("kernel32", "SetEvent", wintypes.BOOL, wintypes.HANDLE)(event):
-            raise OSError("the shared block could not be set")
-        return name in _latched or is_set(event)
+            changed = [change_event("ResetEvent", f"{RUN_NAME}-continuity-{role}"), change_event("SetEvent", name)]
+            if not all(changed):  # both were tried, and either one is enough to block the other processes
+                raise OSError("a shared event could not be changed")
+        return name in _latched or is_set(shared_event(name))
 
 
 class Job:
@@ -224,7 +229,7 @@ class Finished:
     exit_code: int | None
     output: bytes
     stopped: str = ""  # why the run cannot be trusted as complete, or empty
-    lost: bool = False  # part of the output may be missing
+    lost: bool = False  # part of the output may be missing, e.g. because ATM ended the program
     started: bool = True  # False only if it is certain that the program did not run any code
 
 
@@ -340,4 +345,4 @@ def run_process(command: list[str], folder: Path, environment: dict[str, str], p
                     time.sleep(0.05)
     finally:
         problem = end(job, process, streams)
-    return Finished(process.returncode, bytes(streams.output), stopped or problem, streams.lost)
+    return Finished(process.returncode, bytes(streams.output), stopped or problem, streams.lost or bool(stopped))

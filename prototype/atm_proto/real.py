@@ -169,6 +169,8 @@ class RealDispatcher:
             return Quota(Availability.UNKNOWN, now, "ATM", "no observation supplied")
         if not timedelta(0) <= now - held.observed_at <= MAX_QUOTA_AGE:
             return Quota(Availability.UNKNOWN, now, "ATM", "the last observation is stale")
+        if not process.continuous(role.value):
+            return Quota(Availability.UNKNOWN, now, "ATM", "an observation does not show that no limit was lost")
         return held
 
     def _from_history(self, role: Role) -> Quota | None:
@@ -228,6 +230,9 @@ class RealDispatcher:
                 self._observations[role] = quota
                 check_root(SANDBOX_ROOT)
                 SANDBOX_ROOT.mkdir(exist_ok=True)
+                known = self._from_account(role)
+                if known and strength(known)[0] > strength(quota)[0]:
+                    return True  # a suspicion never replaces the record of a confirmed limit
                 self._account_file(role).write_text(text, "utf-8")
                 if self._account_file(role).read_text("utf-8") == text:
                     return True
@@ -532,14 +537,18 @@ class RealDispatcher:
                                  {"real_run": run, "cause": cause, "exit_code": exit_code})
 
     def recover(self, task_id: str) -> Task:
-        """After a crash of ATM: pause a real run that nobody is watching. It is not requeued or repeated."""
+        """After a crash of ATM: pause a real run that nobody is watching. It is not requeued or repeated.
+
+        It may have reached a limit, so this journal and the account record keep a suspicion.
+        """
         last = self._store.events(task_id)[-1]
         if last.to_status is not Status.RUNNING or last.details.get("emulated") is not False:
             raise InvalidTransition("only an interrupted real run can be recovered")
         with only_run():
             role = self._store.get_task(task_id).role
-            if self._from_account(role) is None:  # the record of the run is gone, but it may have hit a limit
-                self.record_quota(role, Quota(
-                    Availability.SUSPECTED_EXHAUSTED, datetime.now(timezone.utc), "ATM",
-                    "the end of a run is unknown"))
+            suspicion = Quota(Availability.SUSPECTED_EXHAUSTED, datetime.now(timezone.utc), "ATM",
+                              "the end of a run is unknown")
+            self._keep_in_journal(role, PauseReason.SUSPECTED_EXHAUSTED, {
+                "exhausted_agent": role.value, "account_record": self._remember(role, suspicion),
+                "observation": suspicion.as_dict()})
             return self._interrupt(task_id, last.id, "ATM stopped during the run", None)

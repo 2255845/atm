@@ -1249,7 +1249,10 @@ with mock.patch.object(real, "run_process", side_effect=process.NotStarted("admi
             self.assertFalse(original("claude"))
 
     def late_report(self) -> subprocess.Popen:
-        """Another process that cannot get the guard. It prints when its block is on disk and when it returns."""
+        """Another process that cannot get the guard. It is still waiting for it when this returns.
+
+        It reports each step, so the order does not depend on how long anything takes.
+        """
         code = f"""
 import sys
 from datetime import datetime, timezone
@@ -1262,8 +1265,10 @@ real.SANDBOX_ROOT = Path({str(self.root)!r})
 guard, told = process.account_guard, []
 def waiting():
     if not told:
-        told.append(True)
         print("written", flush=True)
+    if len(told) == 1:
+        print("waiting", flush=True)  # one whole attempt has failed, and it has not returned
+    told.append(True)
     return guard()
 process.account_guard = waiting  # used only to wait: the dispatcher has its own reference
 dispatcher = real.RealDispatcher(Store(Path({str(self.path.with_name(f"{uuid.uuid4()}.db"))!r})))
@@ -1276,6 +1281,7 @@ print("returned", flush=True)
         self.addCleanup(reporter.kill)
         self.assertEqual(reporter.stdout.readline(), "written\n")
         self.assertEqual(len(list(self.root.glob("exhausted-claude-*.json"))), 1)
+        self.assertEqual(reporter.stdout.readline(), "waiting\n")
         return reporter
 
     def test_block_written_without_the_guard_is_ordered_with_the_start(self):
@@ -1305,8 +1311,6 @@ print("returned", flush=True)
 
         def after(program) -> None:
             reporters.append(self.late_report())
-            with self.assertRaises(subprocess.TimeoutExpired):  # its guard timeout is far shorter
-                reporters[0].wait(1)
             resume(program)
 
         with mock.patch.object(process, "resume", after):
@@ -1394,6 +1398,79 @@ print("returned", flush=True)
                 self.assertIs(self.dispatcher().quota(Role.CLAUDE).availability, Availability.SUSPECTED_EXHAUSTED)
         self.assertIs(self.dispatcher().quota(Role.CLAUDE).availability, Availability.UNKNOWN)
 
+    def test_answer_of_a_program_that_atm_ended_is_never_complete(self):
+        """An error answer fits the exit code that ATM itself causes, but more output could have followed."""
+        self.new_database()
+        code = f"import sys, time; sys.stdout.buffer.write({lines(ERROR)!r}); sys.stdout.flush(); time.sleep(60)"
+        task = self.launch(code, timeout=2)
+        self.assertEqual((task.pause_reason, self.details(task)["cause"]), (PauseReason.INTERRUPTED, "timeout"))
+        self.assert_exhausted()
+
+    def test_observation_cannot_replace_the_missing_proof(self):
+        for lose in (self.all_processes_ended, lambda: process.latch("claude", block=True)):
+            with self.subTest(lose=lose):
+                self.new_database()
+                dispatcher, task = self.dispatcher(), self.new_task()
+                dispatcher.record_quota(Role.CLAUDE, Quota(Availability.AVAILABLE, datetime.now(timezone.utc), "test"))
+                self.assertIs(dispatcher.quota(Role.CLAUDE).availability, Availability.AVAILABLE)
+                lose()
+                self.assertIsNot(dispatcher.quota(Role.CLAUDE).availability, Availability.AVAILABLE)
+                with self.assertRaisesRegex(LaunchBlocked, real.UNPROVEN):
+                    dispatcher.launch(task, dispatcher.issue_ticket(task, Role.CLAUDE, True))
+                self.all_processes_ended()
+                self.establish_continuity()
+
+    def test_nothing_in_atm_gives_the_missing_proof(self):
+        """Every public method of the dispatcher, what the window calls, and the one place that sets events."""
+        self.all_processes_ended()
+        controller = Controller()
+        self.addCleanup(controller.close)
+        controller.open(self.path.with_name("window.db"), create=True)
+        with mock.patch.object(real, "run_process", side_effect=AssertionError("a program was started")):
+            for role in Role:
+                shown = controller.create_task("Task", "", role.value)
+                controller.record_quota(role.value, "available", "", False)
+                self.assertIn(real.UNPROVEN, controller.check_real(shown.id))
+                controller.dispatch(shown.id)
+                dispatcher, task = self.dispatcher(FakeClaude(), FakeCodex()), self.new_task(role)
+                dispatcher.record_quota(role, Quota(Availability.AVAILABLE, datetime.now(timezone.utc), "test"))
+                ticket = dispatcher.issue_ticket(task, role, True)
+                self.assertIn(real.UNPROVEN, dispatcher.blocks(task))
+                with self.assertRaisesRegex(LaunchBlocked, real.UNPROVEN):
+                    dispatcher.launch(task, ticket)
+                self.store._start(task, {"agent": role.value, "emulated": False})
+                dispatcher.recover(task)
+                dispatcher.record_quota(role, Quota(Availability.CONFIRMED_EXHAUSTED, datetime.now(timezone.utc), "x"))
+                self.assertFalse(process.is_set(process.shared_event(f"{process.RUN_NAME}-continuity-{role.value}")))
+        source = {path.name: path.read_text("utf-8") for path in Path(real.__file__).parent.glob("*.py")}
+        self.assertEqual({name: text.count('"SetEvent"') for name, text in source.items() if "SetEvent" in text},
+                         {"process.py": 1})
+        self.assertIn('change_event("SetEvent", name)]', source["process.py"])
+        self.assertEqual({name: text.count("run_process(") for name, text in source.items() if "run_process(" in text},
+                         {"process.py": 1, "real.py": 1})  # its definition, and the one call behind both gates
+        self.assertEqual([name for name, text in source.items() if "Popen(" in text], ["process.py"])
+
+    def test_each_shared_event_is_changed_although_the_other_fails(self):
+        change, names = process.change_event, {"ResetEvent": "continuity", "SetEvent": "unrecorded"}
+        for refused in names:
+            with self.subTest(refused=refused):
+                self.all_processes_ended()
+                self.establish_continuity()
+                with mock.patch.object(process, "change_event",
+                                       lambda function, name: function != refused and change(function, name)), \
+                        self.assertRaises(OSError):
+                    process.latch("claude", block=True)
+                proof, lost = (process.is_set(process.shared_event(f"{process.RUN_NAME}-{name}-claude"))
+                               for name in names.values())
+                self.assertEqual((proof, lost), (refused == "ResetEvent", refused == "ResetEvent"))
+
+    def test_suspicion_does_not_replace_a_confirmed_record(self):
+        dispatcher, now = self.dispatcher(), datetime.now(timezone.utc)
+        for availability in (Availability.CONFIRMED_EXHAUSTED, Availability.SUSPECTED_EXHAUSTED):
+            dispatcher.record_quota(Role.CLAUDE, Quota(availability, now, "test"))
+        self.new_database()
+        self.assertIs(self.dispatcher().quota(Role.CLAUDE).availability, Availability.CONFIRMED_EXHAUSTED)
+
     def test_recovery_restores_a_lost_record(self):
         dispatcher, task = self.dispatcher(), self.new_task()
         with mock.patch.object(real, "run_process", side_effect=KeyboardInterrupt), \
@@ -1403,7 +1480,14 @@ print("returned", flush=True)
         self.reopen()
         self.assertIs(self.dispatcher().recover(task).pause_reason, PauseReason.INTERRUPTED)
         self.check_file()
+        path = self.path
         self.assert_exhausted()
+        self.forget_account()
+        self.store.close()
+        self.path = path
+        self.open()
+        with self.assertRaisesRegex(LaunchBlocked, "suspected_exhausted"):  # by its own journal alone
+            self.start(self.dispatcher(), self.new_task())
 
     def test_unclear_output_keeps_the_account_blocked(self):
         """R67 H2 and M2, R69 H2 and H4: only a complete and consistent answer shows that no limit was missed."""
