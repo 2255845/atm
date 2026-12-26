@@ -79,3 +79,13 @@ For every finding include severity, exact file/function/line, concrete exploit o
 - Commit and push only the report to review/step3-r63.
 - No source changes, no merge, no PR, no real CLI launch, no Step 4.
 - Stop after publishing the report.
+
+## Critical branch clarification — read before starting
+
+The existing branch `review/step3-r63` is intentionally based directly on the exact reviewed implementation commit `ecd0df7c01ec55efd97dd774cedeaadc070789c6`. This is correct and required. Do NOT expect this review branch to point to `main`.
+
+GitHub `main` contains unrelated prompt/documentation history and is not the review base. The code review scope is the diff from accepted Step 2 baseline `7ec28ed5350355cc4b348606feaf2a50edb73ae6` to exact R62 implementation `ecd0df7c01ec55efd97dd774cedeaadc070789c6`, regardless of the report branch's parent.
+
+The review branch currently exists and is identical to `ecd0df7c01ec55efd97dd774cedeaadc070789c6`. Do not recreate, rebase, reset, or otherwise move it. Check out the existing branch, verify its HEAD is exactly that SHA, perform the read-only review and tests, then add and push only `r63.md` as a child commit on this branch. If the branch HEAD has changed unexpectedly, stop and report the exact SHA; do not repair it yourself.
+
+This clarification supersedes any assumption that a review/report branch must originate from `main`.
