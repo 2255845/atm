@@ -23,7 +23,7 @@ From the `prototype` folder in PowerShell, with a clearly synthetic database in 
 python -B -m atm_proto.gui "$env:TEMP\atm-synthetic-demo.db"
 ```
 
-If that file does not exist, it is created. Without a path, the window opens no database until you choose **Open database** or **New database**. A file that is not an ATM prototype database, or is a damaged or incomplete one, is refused and the current database stays open. An existing file is never replaced or repaired. The whole event history is checked against the rules below and against each task. This finds contradictions, not a careful consistent forgery. If the computer's clock was set back between two events of a task, the file is refused as well.
+If that file does not exist, it is created. Without a path, the window opens no database until you choose **Open database** or **New database**. A file that is not an ATM prototype database, or is a damaged or incomplete one, is refused and the current database stays open. An existing file is never replaced or repaired.
 
 1. Create a task and assign it to the Claude or Codex emulator. Creating a task does not dispatch it.
 2. Record a **simulated** quota observation for that emulator.
@@ -34,6 +34,14 @@ If that file does not exist, it is created. Without a path, the window opens no 
 - A reset time is optional, needs a UTC offset and counts as reliable only if you tick the box. Reaching it does not allow dispatch.
 - The list and the countdown change only after an action or **Refresh**.
 - The emulators always succeed here, and there is no manual pause. A task left `running` by a crash can only be cancelled in the window.
+
+### Check when a database is opened
+
+The whole event history is checked against the rules below and against each task. This finds contradictions, not a careful consistent forgery. The check has known limits:
+
+- If the computer's clock was set back between related records of a task, a genuine file is refused as well.
+- `Store.pause` accepts any reason and any notes and does not record who paused the task. A pause with a quota reason and no dispatch data is therefore accepted, although it may be a damaged dispatch record.
+- For the same reason, a manual pause is refused if its notes look like incomplete or contradictory dispatch data: with a quota reason, if they use any of the names `agent`, `emulated` or `quota`; with another reason, only if they use all three.
 
 ## Rules
 

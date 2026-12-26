@@ -1,10 +1,12 @@
 """Read-only check of a whole database before the window switches to it. It never repairs anything.
 
 It accepts only what Store and Orchestrator can write. It finds contradictions, not a careful consistent forgery.
+Times are compared as recorded, so it assumes that the computer's clock was not set back between related records.
 """
 import json
 import sqlite3
 import uuid
+from contextlib import closing
 from datetime import datetime
 
 from .models import (TRANSITIONS, Availability, EmulatorResult, Event, InvalidResult, PauseReason, Quota, Status, Task,
@@ -12,15 +14,40 @@ from .models import (TRANSITIONS, Availability, EmulatorResult, Event, InvalidRe
 from .orchestrator import BLOCKS
 from .store import SCHEMA, Store
 
+DISPATCH_KEYS = {"agent", "emulated", "quota"}
+
 
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
 
 
+def read(db: sqlite3.Connection, sql: str, *values: object) -> list[tuple | sqlite3.Row]:
+    """All rows, with the cursor closed: an open one, kept alive by a traceback, would keep the file in use."""
+    with closing(db.execute(sql, values)) as cursor:
+        return cursor.fetchall()
+
+
 def schema(db: sqlite3.Connection) -> set[tuple[str, ...]]:
-    return {tuple(row) for row in db.execute(
-        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'")}
+    return {tuple(row) for row in read(
+        db, "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'")}
+
+
+def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    require(len(result) == len(pairs), "a JSON object has a repeated key")
+    return result
+
+
+def read_events(db: sqlite3.Connection, task_id: str) -> list[Event]:
+    """Like Store.events, but strict: Store keeps the last of repeated keys and reads an empty status as none."""
+    events = []
+    for number, at, before, after, details in read(
+            db, "SELECT id, at, from_status, to_status, details FROM events WHERE task_id = ? ORDER BY id", task_id):
+        require(isinstance(details, str), f"the event history has missing or unreadable details: event {number}")
+        events.append(Event(number, task_id, at, None if before is None else Status(before), Status(after),
+                            json.loads(details, object_pairs_hook=unique_keys)))
+    return events
 
 
 def validate(store: Store) -> None:
@@ -36,20 +63,22 @@ def validate(store: Store) -> None:
     db.execute("BEGIN")  # one consistent snapshot; nothing is written
     try:
         require(schema(db) == expected, "the schema or the event protection is not the expected one")
-        problem = db.execute("PRAGMA integrity_check(1)").fetchone()[0]
+        problem = read(db, "PRAGMA integrity_check(1)")[0][0]
         require(problem == "ok", problem)
-        # Every event is numbered in the transaction that writes it, so the numbers have no gaps.
-        # Store reads an empty from_status as "none", so it is excluded here.
-        last = db.execute("SELECT max(seq) FROM sqlite_sequence WHERE name = 'events'").fetchone()[0] or 0
-        numbers = [row[0] for row in db.execute(
-            "SELECT id FROM events WHERE typeof(details) = 'text' AND length(from_status) IS NOT 0 ORDER BY id")]
-        require(numbers == list(range(1, last + 1)), "the event history has missing or unreadable rows")
+        # Every event is numbered in the transaction that writes it, so the unique numbers run from 1 without gaps.
+        # The counter is only compared, never used as an amount of work.
+        count, first, last = read(db, "SELECT count(*), min(id), max(id) FROM events")[0]
+        require(count == 0 or (first, last) == (1, count), "the event history has missing or unreadable rows")
+        counter = [tuple(row) for row in read(db, "SELECT name, seq FROM sqlite_sequence LIMIT 2")]
+        require(counter == ([("events", count)] if count else []) and all(type(seq) is int for _, seq in counter),
+                "the event counter does not match the event history")
         checked = 0
-        for task in store.tasks():
-            events = store.events(task.id)
+        for row in read(db, "SELECT * FROM tasks ORDER BY created_at, rowid"):
+            task = Store._task(row)
+            events = read_events(db, task.id)
             check_task(task, events)
             checked += len(events)
-        require(checked == last, "some events belong to no task")
+        require(checked == count, "some events belong to no task")
     except (ValueError, TypeError, AttributeError, LookupError, OverflowError, RecursionError, InvalidResult) as error:
         raise ValueError(f"damaged or incomplete ATM prototype database: {type(error).__name__}: {error}") from error
     finally:
@@ -92,12 +121,17 @@ def details_match(task: Task, event: Event, previous: Event | None) -> bool:
         case Status.CANCELLED:
             return details == {}
         case Status.RUNNING:
-            check_dispatch(task, details, None)
+            check_dispatch(task, event, details, None)
             return True
         case Status.PAUSED:
             reason = PauseReason(details["reason"])
-            if "quota" in details:  # paused by a blocked dispatch, not by a caller
-                check_dispatch(task, {key: value for key, value in details.items() if key != "reason"}, reason)
+            notes = {key: value for key, value in details.items() if key != "reason"}
+            markers = DISPATCH_KEYS & notes.keys()
+            # Store.pause lets a caller use any reason and any notes, and nothing records who paused the task.
+            # Dispatch uses only the reasons in BLOCKS and always writes all three markers. So a pause for another
+            # reason is manual unless it has all three, and one without markers is accepted whatever its reason.
+            if markers and (reason in BLOCKS.values() or markers == DISPATCH_KEYS):
+                check_dispatch(task, event, notes, reason)
                 return previous.to_status is Status.QUEUED
             return True
         case Status.COMPLETED:
@@ -109,12 +143,14 @@ def details_match(task: Task, event: Event, previous: Event | None) -> bool:
     return False
 
 
-def check_dispatch(task: Task, details: dict[str, object], block: PauseReason | None) -> None:
+def check_dispatch(task: Task, event: Event, details: dict[str, object], block: PauseReason | None) -> None:
     """The recorded agent and quota observation must be the ones that lead Orchestrator.dispatch to this outcome."""
     seen = details["quota"]
     reset = seen["reset_at"]
     quota = Quota(Availability(seen["availability"]), datetime.fromisoformat(seen["observed_at"]), seen["source"],
                   seen["detail"], None if reset is None else datetime.fromisoformat(reset), seen["reset_is_reliable"])
+    require(quota.observed_at <= datetime.fromisoformat(event.at),
+            f"the quota observation is later than its dispatch: event {event.id} of task {task.id}")
     require(details == {"agent": task.role.value, "emulated": True, "quota": quota.as_dict()}
             and details["emulated"] is True and BLOCKS[quota.availability] is block,
             f"the recorded dispatch of task {task.id} contradicts its outcome")

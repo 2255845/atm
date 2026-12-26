@@ -1,10 +1,13 @@
 """Databases with the exact schema and protection but a contradictory journal must not replace the open one."""
 import sqlite3
 import tempfile
+import tracemalloc
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from unittest import mock
 
+from atm_proto import controller as controller_module
 from atm_proto.controller import Controller
 from atm_proto.emulators import ClaudeEmulator, CodexEmulator
 from atm_proto.models import Availability, PauseReason, Role, Status
@@ -24,6 +27,10 @@ def orchestrator(store: Store, claude: ClaudeEmulator) -> Orchestrator:
     result = Orchestrator(store, [claude, CodexEmulator()])
     result.set_quota(Role.CLAUDE, quota(Availability.AVAILABLE))
     return result
+
+
+def empty(store: Store) -> None:
+    pass
 
 
 def completed(store: Store) -> None:
@@ -64,6 +71,11 @@ def recovered(store: Store) -> None:
     orchestrator(store, ClaudeEmulator()).dispatch(task_id)
 
 
+def paused(reason: PauseReason, notes: dict[str, object]) -> Callable[[Store], None]:
+    """A manual pause through the public Store.pause, which accepts any notes except `reason`."""
+    return lambda store: store.pause(store.create_task("Task", "", Role.CLAUDE).id, reason, notes)
+
+
 def details(path: str, value: str, event: int) -> str:
     return f"UPDATE events SET details = json_set(details, '$.{path}', json('{value}')) WHERE id = {event}"
 
@@ -87,13 +99,13 @@ CASES: dict[str, tuple[Callable[[Store], None], list[str], str]] = {
     "no events": (cancelled, ["DELETE FROM events", "DELETE FROM sqlite_sequence"], "no events"),
     "first event has a predecessor": (requeued, ["UPDATE events SET from_status = 'paused' WHERE id = 1"],
                                       "does not follow"),
-    "empty predecessor": (requeued, ["UPDATE events SET from_status = '' WHERE id = 1"], "missing or unreadable"),
+    "empty predecessor": (requeued, ["UPDATE events SET from_status = '' WHERE id = 1"], "not a valid Status"),
     "created as running": (interrupted, ["DELETE FROM events WHERE id = 1", "UPDATE events SET id = 1, from_status = "
                                          "NULL", "UPDATE sqlite_sequence SET seq = 1"], "does not follow"),
     "events swapped": (requeued, ["UPDATE events SET id = 9 WHERE id = 2", "UPDATE events SET id = 2 WHERE id = 3",
                                   "UPDATE events SET id = 3 WHERE id = 9"], "does not follow"),
     "removed pause and requeue": (recovered, ["DELETE FROM events WHERE id IN (3, 4)"], "missing or unreadable"),
-    "removed last event": (cancelled, ["DELETE FROM events WHERE id = 2"], "missing or unreadable"),
+    "removed last event": (cancelled, ["DELETE FROM events WHERE id = 2"], "counter"),
     "duplicated last event": (cancelled, ["INSERT INTO events(task_id, at, from_status, to_status, details) SELECT "
                                           "task_id, at, from_status, to_status, details FROM events WHERE id = 2"],
                               "does not follow"),
@@ -134,6 +146,64 @@ CASES: dict[str, tuple[Callable[[Store], None], list[str], str]] = {
     "reliability is text": (completed, [details("quota.reset_is_reliable", '"false"', 2)], "reset_is_reliable"),
     "unknown quota field": (completed, [details("quota.extra", "1", 2)], "dispatch"),
     "running without quota": (completed, ["UPDATE events SET details = '{}' WHERE id = 2"], "KeyError"),
+    # R57-01: the counter SQLite keeps for event numbers
+    "second counter": (completed, ["INSERT INTO sqlite_sequence VALUES('events', 1)"], "counter"),
+    "second counter, equal": (completed, ["INSERT INTO sqlite_sequence VALUES('events', 3)"], "counter"),
+    "second counter, NULL": (completed, ["INSERT INTO sqlite_sequence VALUES('events', NULL)"], "counter"),
+    "NULL counter": (completed, ["UPDATE sqlite_sequence SET seq = NULL"], "counter"),
+    "missing counter": (completed, ["DELETE FROM sqlite_sequence"], "counter"),
+    "text counter": (completed, ["UPDATE sqlite_sequence SET seq = '3x'"], "counter"),
+    "fractional counter": (completed, ["UPDATE sqlite_sequence SET seq = 3.5"], "counter"),
+    "real counter": (completed, ["UPDATE sqlite_sequence SET seq = 3.0"], "counter"),
+    "inflated counter": (completed, [f"UPDATE sqlite_sequence SET seq = {2 ** 62}"], "counter"),
+    "NULL counter, empty": (empty, ["INSERT INTO sqlite_sequence VALUES('events', NULL)"], "counter"),
+    "zero counter, empty": (empty, ["INSERT INTO sqlite_sequence VALUES('events', 0)"], "counter"),
+    "counter after a full deletion": (completed, ["DELETE FROM events", "DELETE FROM tasks"], "counter"),
+    # R57-02: repeated keys
+    "repeated role": (completed, ["UPDATE events SET details = '{\"role\": \"codex\", \"role\": \"claude\"}' "
+                                  "WHERE id = 1"], "repeated key"),
+    "repeated availability": (completed, ["UPDATE events SET details = replace(details, '\"availability\":', "
+                                          "'\"availability\": \"unknown\", \"availability\":') WHERE id = 2"],
+                              "repeated key"),
+    "repeated key in a note": (requeued, ["UPDATE events SET details = '{\"reason\": \"OWNER\", \"note\": "
+                                          "[{\"a\": 1, \"\\u0061\": 1}]}' WHERE id = 2"], "repeated key"),
+    "malformed JSON": (completed, ["UPDATE events SET details = '{' WHERE id = 2"], "JSONDecodeError"),
+    # R57-03: observations from after the dispatch
+    "run observed later": (completed, [details("quota.observed_at", f'"{LATER}"', 2)], "later than"),
+    "block observed later": (blocked, [details("quota.observed_at", f'"{LATER}"', 2)], "later than"),
+    # R57-04: damaged dispatch evidence
+    "blocked without quota": (blocked, ["UPDATE events SET details = json_remove(details, '$.quota') WHERE id = 2"],
+                              "KeyError"),
+    "blocked, not emulated, no quota": (blocked, ["UPDATE events SET details = '{\"reason\": "
+                                                  "\"WAITING_FOR_QUOTA_POLICY\", \"agent\": \"codex\", \"emulated\": "
+                                                  "false}' WHERE id = 2"], "KeyError"),
+    "blocked, not emulated": (blocked, [details("emulated", "false", 2)], "dispatch"),
+    "blocked without agent": (blocked, ["UPDATE events SET details = json_remove(details, '$.agent') WHERE id = 2"],
+                              "dispatch"),
+    "blocked with only a quota text": (paused(PauseReason.WAITING_FOR_QUOTA_POLICY, {"quota": "note"}), [],
+                                       "TypeError"),
+    "blocked for another agent": (blocked, [details("agent", '"claude"', 2)], "dispatch"),
+    "blocked for another reason": (blocked, [details("reason", '"CONFIRMED_EXHAUSTED"', 2),
+                                             "UPDATE tasks SET pause_reason = 'CONFIRMED_EXHAUSTED'"], "dispatch"),
+    "dispatch evidence on an owner pause": (blocked, [details("reason", '"OWNER"', 2),
+                                                      "UPDATE tasks SET pause_reason = 'OWNER'"], "dispatch"),
+}
+
+SAME_TIME = "UPDATE events SET details = json_set(details, '$.quota.observed_at', at) WHERE id = 2"
+EARLIER = details("quota.observed_at", '"2020-01-01T00:00:00.000000+00:00"', 2)
+RESET = [details("quota.reset_at", f'"{LATER}"', 2), details("quota.reset_is_reliable", "true", 2)]
+ACCEPTED: dict[str, tuple[Callable[[Store], None], list[str]]] = {
+    "run observed at the same time": (completed, [SAME_TIME]),
+    "run observed earlier": (completed, [EARLIER]),
+    "run with a future reset": (completed, RESET),
+    "block observed at the same time": (blocked, [SAME_TIME]),
+    "block observed earlier": (blocked, [EARLIER]),
+    "block with a future reset": (blocked, RESET),
+    "owner note named quota": (paused(PauseReason.OWNER, {"quota": "owner note"}), []),
+    "owner notes of any shape": (paused(PauseReason.OWNER, {"agent": None, "emulated": False, "x": [{"y": {}}]}), []),
+    "interruption note": (paused(PauseReason.INTERRUPTED, {"agent": "gone"}), []),
+    # Cannot be told apart from damaged dispatch evidence that lost all three markers
+    "manual pause with a quota reason": (paused(PauseReason.CONFIRMED_EXHAUSTED, {"note": "seen by owner"}), []),
 }
 
 
@@ -166,30 +236,76 @@ class ValidationTest(unittest.TestCase):
         self.active.open(active_path, create=True)
         self.active.record_quota("claude", "available", "", False)
         observation = self.active.orchestrator.quota(Role.CLAUDE)
+        session, dispatcher = self.active.store, self.active.orchestrator
         for name, (make, statements, message) in CASES.items():
             with self.subTest(case=name):
                 path = self.candidate(name, make, statements)
-                before, tasks = path.read_bytes(), self.active.tasks()
-                with self.assertRaisesRegex(ValueError, f"damaged or incomplete.*{message}"):
-                    self.active.open(path, create=False)
-                self.assertEqual(path.read_bytes(), before)
-                path.rename(path.with_suffix(".closed"))  # Windows refuses this while the file is still open
+                before, tasks, opened = path.read_bytes(), self.active.tasks(), []
+
+                def remember(path: Path) -> Store:
+                    opened.append(Store(path))
+                    return opened[-1]
+
+                refused = None
+                with mock.patch.object(controller_module, "Store", side_effect=remember):
+                    try:
+                        self.active.open(path, create=False)
+                    except ValueError as error:  # assertRaises would clear the traceback and hide a file still in use
+                        refused = str(error)
+                        self.assertEqual(path.read_bytes(), before)
+                        path.rename(path.with_suffix(".closed"))  # only Windows refuses this for an open file
+                self.assertIsNotNone(refused, "the database was accepted")
+                self.assertRegex(refused, f"damaged or incomplete.*{message}")
+                with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+                    opened[0].tasks()
                 self.assertEqual((self.active.path, self.active.tasks()), (active_path, tasks))
+                self.assertIs(self.active.store, session)
+                self.assertIs(self.active.orchestrator, dispatcher)
                 self.assertIs(self.active.orchestrator.quota(Role.CLAUDE), observation)
                 task = self.active.create_task(name, "", "claude")
                 self.assertIn("completed", self.active.dispatch(task.id))
 
+    def test_inflated_counter_costs_no_memory(self):
+        path = self.candidate("inflated", completed, ["UPDATE sqlite_sequence SET seq = 2000000"])
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        with self.assertRaisesRegex(ValueError, "counter"):
+            self.active.open(path, create=False)
+        self.assertLess(tracemalloc.get_traced_memory()[1], 2_000_000)
+
+    def test_genuine_evidence_and_manual_notes_are_accepted(self):
+        for name, (make, statements) in ACCEPTED.items():
+            with self.subTest(case=name):
+                path = self.candidate(name, make, statements)
+                before = path.read_bytes()
+                store = Store(path)
+                history = store.events(store.tasks()[0].id)
+                store.close()
+                self.active.open(path, create=False)
+                self.assertEqual(self.active.store.events(self.active.tasks()[0].id), history)
+                self.active.close()
+                self.assertEqual(path.read_bytes(), before)
+
     def test_every_supported_history_is_accepted_unchanged(self):
-        makers = (completed, failed, blocked, requeued, cancelled, interrupted, recovered)
+        def queued(store: Store) -> None:
+            store.create_task("Task", "", Role.CODEX)
+
+        def rolled_back(store: Store) -> None:
+            store._db.execute("CREATE TEMP TRIGGER refuse AFTER INSERT ON main.events "
+                              "BEGIN SELECT RAISE(ABORT, 'refused'); END")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "refused"):
+                store.create_task("Task", "", Role.CLAUDE)
+            store._db.execute("DROP TRIGGER refuse")
+
+        makers = (rolled_back, queued, completed, failed, blocked, requeued, cancelled, interrupted, recovered)
 
         def everything(store: Store) -> None:
             for make in makers:
                 make(store)
-                with self.assertRaises(Exception):  # a write that is rolled back must not leave a gap in the numbers
-                    store.create_task("bad \ud800", "", Role.CLAUDE)
+                rolled_back(store)  # must not leave a gap in the numbers
 
-        for make in (lambda store: None, *makers, everything):
-            name = getattr(make, "__name__", "").strip("<>") or "empty"
+        for make in (empty, *makers, everything):
+            name = make.__name__
             with self.subTest(history=name):
                 path = self.candidate(name, make, [])
                 before = path.read_bytes()
