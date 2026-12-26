@@ -1,6 +1,6 @@
-# ATM prototype, Step 1
+# ATM prototype — Step 1 baseline notes
 
-A small educational core: tasks, a SQLite history and **emulated** Claude and Codex agents. It is outside the v0.3.10 implementation stages and does not implement, validate or authorize any of them. It has no GUI and no connection to real agents, quotas or projects.
+This file documents the Step 1 core baseline only. Later steps added a GUI and real-CLI adapter code; consult the repository-root `AI_TEAM_MANAGER_SECTION_STATUS.md` for the current stage and limitations. The prototype remains outside the v0.3.10 implementation stages and does not implement, validate or authorize them.
 
 Needs Python 3.11 or later, no packages. Tested on 3.14.11 and 3.15.3 on Windows.
 
@@ -51,3 +51,12 @@ The demo completes one task and shows a second one blocked because no quota data
 - Codex is only a second worker here. Review verdicts, review limits and independent review are not modelled.
 
 **Owner decision needed before Step 2:** what a real-agent run should do when quota data is unknown. Until then it is blocked.
+
+
+## Team instructions and review-cycle policy
+
+For ATM work, the canonical team regulation is the repository-root `README.md`. The owner decisions and clarifications are in `../OWNER_DECISIONS_AND_INSTRUCTION_CLARIFICATIONS.md`. Do not treat a local `_AI_TEAM` copy as a competing authority; do not access it when the task prohibits it.
+
+The standard work cycle is limited to three Claude task assignments and three launched independent Codex reviews, paired T1→R1→T2→R2→T3→R3. After the third task/review, stop, report the outcome to the owner, and request a new direct instruction before doing more work. An earlier accepted result ends the cycle early. An UNRESOLVED Codex attempt consumes a review slot.
+
+Python compatibility policy: minimum supported version is 3.11+. The verified Windows test interpreters currently recorded are 3.14.11 and 3.15.3. Do not silently raise the minimum to 3.12; if code requires a newer minimum, report the incompatibility and request an explicit owner decision.
