@@ -80,7 +80,7 @@ def child(folder, scenario, arg):
 
 def spawn(folder, scenario, arg="", at=0):
     env = {"SYSTEMROOT": os.environ["SYSTEMROOT"], "S0_CRASH_AT": str(at)}
-    return subprocess.run([sys.executable, "-I", "-B", os.path.abspath(__file__), "child", folder, scenario, arg], env=env,
+    return subprocess.run([sys.executable, "-I", "-S", "-B", os.path.abspath(__file__), "child", folder, scenario, arg], env=env,
                           capture_output=True, stdin=subprocess.DEVNULL, timeout=120, creationflags=0x08000000)
 
 
@@ -404,7 +404,82 @@ def after_restore(c, name, p, grant, before, kind):
     c.add(name + ": новая задача возможна", not refused(p.led.task, "fresh") and p.sync() == "OK")
 
 
+def denied_why(fn, *a):
+    """Причина именно отказа модели. Ошибка SQLite или иная ошибка отказом не считается."""
+    try:
+        fn(*a)
+    except tm.Denied as e:
+        return str(e)
+    return None
+
+
+def first_setup_cases(c, root):
+    """0.31, раздел 14.5: у каждого отказа ровно один признак. Без этого признака та же папка настраивается."""
+    def with_copy(d):
+        p, _, _ = prepared(root, os.path.basename(d))
+        p.close()
+        for path in (p.lp, p.ap, p.cp):
+            for ext in ("", "-wal", "-shm"):
+                if os.path.exists(path + ext):
+                    os.unlink(path + ext)
+
+    def with_hello(sql, *a):
+        def make(d):
+            os.makedirs(d)
+            atm = tm.atm_create(os.path.join(d, "atm.db"))
+            atm.db.execute(sql, a)
+            atm.close()
+        return make
+
+    def without_copy(d):
+        shutil.rmtree(os.path.join(d, "copies"))
+
+    def sql_undo(sql):
+        def undo(d):
+            atm = tm.Atm(os.path.join(d, "atm.db"))
+            atm.db.execute(sql)
+            atm.close()
+        return undo
+
+    def state(d):
+        """Всё, что отказ не должен менять: состав папки и содержимое рабочей базы."""
+        names = sorted(n for n in os.listdir(d) if not n.endswith(("-wal", "-shm")))
+        if not os.path.exists(os.path.join(d, "atm.db")):
+            return names, None
+        atm = tm.Atm(os.path.join(d, "atm.db"))
+        try:
+            return names, [atm.q(f"SELECT * FROM {t} ORDER BY 1") for t in ("meta", "ops", "events", "tasks")]
+        finally:
+            atm.close()
+
+    drop = "DELETE FROM tasks"
+    for name, make, undo, why in (
+            ("известна резервная копия, основных файлов нет", with_copy, without_copy, "известна резервная копия"),
+            ("hello: поколение не null", with_hello("UPDATE meta SET v=? WHERE k='gen'", json.dumps(tm.new())),
+             sql_undo("UPDATE meta SET v='null' WHERE k='gen'"), "поколение не null"),
+            ("hello: last_acked_event_no не 0", with_hello("UPDATE meta SET v='1' WHERE k='acked'"),
+             sql_undo("UPDATE meta SET v='0' WHERE k='acked'"), "last_acked_event_no не 0"),
+            ("hello: счётчик ревью не 0", with_hello("INSERT INTO tasks VALUES('t','ACTIVE',1,0)"), sql_undo(drop), "счётчики не пусты"),
+            ("hello: счётчик исправлений не 0", with_hello("INSERT INTO tasks VALUES('t','ACTIVE',0,1)"), sql_undo(drop),
+             "счётчики не пусты")):
+        d = os.path.join(root, "first-" + tm.h(name)[:8])
+        make(d)
+        before = state(d)
+        p = tm.Pair(d)
+        got = denied_why(p.first_setup)
+        p.close()
+        c.add("первая настройка, " + name + ": отказ", got == "первая настройка: " + why, got or "отказа нет")
+        c.add("первая настройка, " + name + ": ничего не создано и не изменено", state(d) == before)
+        # Контроль: отказ вызвал именно этот признак
+        undo(d)
+        p = tm.Pair(d)
+        got = denied_why(p.first_setup)
+        c.add("контроль без признака, " + name, True if got is None and p.hello() == "OK" else None, got)
+        p.close()
+
+
 def check_31(c, root):
+    first_setup_cases(c, root)
     for kind in ("atm", "ledger", "pair", "empty"):
         p, pair, grant = prepared(root, "r-" + kind)
         before = {"gen": p.led.get("gen"), "atm": p.atm.get("atm")}

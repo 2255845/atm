@@ -293,6 +293,10 @@ CREATE TABLE tasks(task TEXT PRIMARY KEY, state TEXT, valid INTEGER DEFAULT 0, f
     def counters(self):
         return {t: [v, f, s] for t, v, f, s in self.q("SELECT task,valid,fix,state FROM tasks ORDER BY task")}
 
+    def hello_ok(self):
+        """Значения ответа hello.ok, по которым раздел 14.5 допускает первую настройку."""
+        return {"gen": self.get("gen"), "acked": self.get("acked"), "counters": self.counters()}
+
     # --- раздел 8.7: отметку меняют только две команды ---
     def advance(self, m):
         """ledger.advance. Отсутствие любого поля - отказ."""
@@ -384,12 +388,28 @@ class Pair:
         return value
 
     def first_setup(self):
-        """Шаг 5 раздела 14.5: первая настройка допустима, только если прежних следов нет."""
-        need(not any(os.path.exists(p) for p in (self.lp, self.ap, self.cp)), "это не первая настройка")
+        """Шаг 5 раздела 14.5: нет журнала, файла контрольных значений и известных копий, а hello ATM DB пуст.
+
+        Все условия проверяются до первой записи: при отказе ничего не создаётся и не меняется."""
+        need(not any(os.path.exists(p) for p in (self.lp, self.cp)), "первая настройка: есть журнал или файл значений")
+        need(not self.known_copies(), "первая настройка: известна резервная копия")
+        if os.path.exists(self.ap):  # рабочую базу могла заранее создать сама служба ATM
+            self.atm = Atm(self.ap)
+            seen = self.atm.hello_ok()
+            need(seen["gen"] is None, "первая настройка: поколение не null")
+            need(seen["acked"] == 0, "первая настройка: last_acked_event_no не 0")
+            need(seen["counters"] == {}, "первая настройка: счётчики не пусты")
+        else:
+            self.atm = atm_create(self.ap)
         self.led = ledger_create(self.lp, new(), restoring="first")
-        self.atm = atm_create(self.ap)
         self.finish_restore()
         return self
+
+    def known_copies(self):
+        """Известные копии модели: папка copies, в том числе незавершённые копии, и базы, сохранённые при восстановлении."""
+        copies = os.path.join(self.dir, "copies")
+        return ([n for n in os.listdir(copies)] if os.path.isdir(copies) else []) + [
+            n for n in os.listdir(self.dir) if n.startswith("before-")]
 
     def finish_restore(self):
         """Шаг 8 раздела 14.5: решение владельца, trust.commit, затем отдельный файл и снятие отметки."""

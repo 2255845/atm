@@ -2,7 +2,8 @@
 
 Без файла разрешения OWNER_GO.json, при STOP.json, при несовпавших хешах комплекта или копии в ATM-S0 и без
 PASS обязательных предшествующих проверок ничего не запускает. После любого результата, кроме PASS, создаёт
-STOP.json. Сама не устанавливает, не перезагружает Windows, не меняет брандмауэр, не слушает сетевые порты
+STOP.json. Свою подлинность не доказывает: до её запуска комплект сверяет внешний ATM_STAGE_0A_BOOTSTRAP.ps1.
+Сама не устанавливает, не перезагружает Windows, не меняет брандмауэр, не слушает сетевые порты
 и не вызывает root.
 """
 import base64
@@ -11,6 +12,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import secrets
 import socket
 import stat
@@ -21,10 +23,15 @@ import time
 import uuid
 
 sys.dont_write_bytecode = True
+# Защита от случайного прямого запуска, а не доказательство: значение может задать любой. Подлинность проверяет bootstrap
+BOOT = os.environ.pop("S0_BOOT", "")
+if not re.fullmatch("[0-9a-f]{64}", BOOT):
+    raise SystemExit("STOP: запуск только через bootstrap, см. ROOT_COMMANDS.md")
 HERE = os.path.dirname(os.path.abspath(__file__))
 KIT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(KIT, "atm")]
 import db_checks  # noqa: E402
+import directives  # noqa: E402
 import fp2_win  # noqa: E402
 import git_checks  # noqa: E402
 import names_check  # noqa: E402
@@ -52,6 +59,18 @@ NEEDS = {
 SETS = {"0.6": ("gates",), "0.8": ("variants-claude",), "0.11": ("time",), "0.12": ("time",), "0.14": ("limits",),
         "0.10A": ("variants-claude", "variants-codex", "variants-check")}
 
+# Свойства systemd, которые сравниваются до и после проверки (D-Bus). Нет хотя бы одного - сверка не выполнена.
+# Счётчики, время, расход ресурсов и порядок зависимостей сюда не входят: они меняются сами
+EFFECTIVE = {
+    "Unit": ["Id", "LoadState", "ActiveState", "FragmentPath", "SourcePath", "DropInPaths", "NeedDaemonReload", "UnitFileState"],
+    "Service": sorted({*directives.PROPS, "Type", "Restart", "ExecStartPre", "ExecStart", "ExecStartPost", "ExecStopPost",
+                       "Environment", "EnvironmentFiles", "WorkingDirectory", "RootDirectory", "DynamicUser",
+                       "AmbientCapabilities", "RuntimeMaxUSec", "TimeoutStopUSec", "CPUQuotaPerSecUSec", "MemoryMax",
+                       "MemorySwapMax", "TasksMax", "LimitFSIZE", "Delegate"}),
+    "Socket": ["Listen", "Accept", "MaxConnections", "SocketUser", "SocketGroup", "SocketMode", "DirectoryMode", "RemoveOnStop"]}
+# 0.12 сама останавливает ATM-S0. Сокеты после этого выключены: отличие записывается, но нарушением не считается
+RESTARTED = {"0.12": ("ActiveState",)}
+
 
 # ---------- Допуск к запуску ----------
 def manifest():
@@ -74,13 +93,15 @@ def manifest():
 
 
 def approved():
-    """Общая часть допуска. OWNER_GO.json создаёт владелец. Поля: run_id, manifest_sha256, checks, permits, expires, git, git_real, python."""
+    """Общая часть допуска. OWNER_GO.json создаёт владелец. Поля: run_id, manifest_sha256, bootstrap_sha256, checks, permits, expires, git, git_real, python."""
     if not os.path.exists(GO):
         raise SystemExit("Отказ: нет разрешения владельца " + GO)
     if os.path.exists(STOP):
         raise SystemExit("Отказ: прежняя проверка не дала PASS. Решение принимает владелец: " + STOP)
     with open(GO, encoding="utf-8-sig") as f:
         go = json.load(f)
+    if go["bootstrap_sha256"] != BOOT:
+        raise SystemExit("Отказ: разрешение выдано для другого bootstrap")
     if str(uuid.UUID(go["run_id"])) != go["run_id"] or go["manifest_sha256"] != manifest()[0]:
         raise SystemExit("Отказ: разрешение выдано для другого комплекта")
     if datetime.datetime.now(datetime.timezone.utc) > datetime.datetime.fromisoformat(go["expires"]).astimezone(datetime.timezone.utc):
@@ -121,7 +142,7 @@ def previous(go, check):
     old, c = json.loads(data), Cases()
     c.items = old["cases"]
     if listed != [sha(data), "result.json"] or old["check"] != check or old["run_id"] != go["run_id"] \
-            or old["manifest_sha256"] != go["manifest_sha256"] or old["verdict"] != c.verdict(()):
+            or old["manifest_sha256"] != go["manifest_sha256"] or old["bootstrap_sha256"] != BOOT or old["verdict"] != c.verdict(()):
         raise SystemExit(f"Отказ: доказательства проверки {check} не согласованы")
     return old["verdict"]
 
@@ -139,11 +160,23 @@ def verifier():
 
 def look(names):
     argv = ["wsl.exe", "--distribution", DISTRO, "--user", "nobody", "--exec", "/usr/bin/python3", "-I", "-B", "-"]
-    p = subprocess.run(argv, input=f"UNITS = {json.dumps(names)}\n".encode() + verifier(), capture_output=True, timeout=120,
-                       creationflags=NOWIN)
+    head = f"UNITS = {json.dumps(names)}\nPROPS = {json.dumps(EFFECTIVE)}\n".encode()
+    p = subprocess.run(argv, input=head + verifier(), capture_output=True, timeout=300, creationflags=NOWIN)
     if p.returncode:
         raise RuntimeError("копия не прочитана: " + p.stderr.decode("utf-8", "replace")[-300:])
-    return json.loads(p.stdout)
+    seen = json.loads(p.stdout)
+    for name in names:
+        kind = "Socket" if name.endswith(".socket") else "Service"
+        if set(seen["loaded"].get(name, {})) != set(EFFECTIVE["Unit"]) | set(EFFECTIVE[kind]):
+            raise RuntimeError("неполная конфигурация systemd: " + name)
+    if set(seen["loaded"]) != set(names):
+        raise RuntimeError("systemd сообщил о других службах")
+    return seen
+
+
+def unit_names(sets):
+    """Полный список служб проверки. Один и тот же до и после неё. Шаблон представлен экземпляром s0probe."""
+    return sorted(os.path.basename(p).replace("@.", "@s0probe.") for p in expected(sets)[2])
 
 
 def expected(sets):
@@ -191,14 +224,13 @@ def compare(seen, sets):
     group = seen["frozen_group"]
     if (group and group["members"]) != (None if sets is None else FROZEN):
         bad.append(f"группа atm-frozen: {group}")
-    loaded = {u.get("Id"): u for u in seen["loaded"]}
     for path in unit_files:
         name = os.path.basename(path)
-        u = loaded.get(name.replace("@.", "@s0probe."), {})
-        want = {"LoadState": "loaded", "FragmentPath": path, "DropInPaths": "", "NeedDaemonReload": "no"}
+        u = seen["loaded"][name.replace("@.", "@s0probe.")]
+        want = {"LoadState": "loaded", "FragmentPath": path, "DropInPaths": [], "NeedDaemonReload": False}
         if name.endswith(".socket"):
             want["ActiveState"] = "active"
-        wrong = {k: u.get(k, "") for k in want if u.get(k, "") != want[k]}
+        wrong = {k: u[k] for k in want if u[k] != want[k]}
         if wrong:
             bad.append(f"systemd загрузил другое: {name} {wrong}")
     return bad, {"files": files, "units": unit_files, "wsl.conf": wsl_conf}
@@ -208,8 +240,7 @@ def preflight(go, label, sets):
     """Сверка перед запуском. Любое расхождение или ошибка: STOP, проверка не начинается."""
     seen, want = None, None
     try:
-        names = [os.path.basename(p).replace("@.", "@s0probe.") for p in expected(sets)[2]]
-        seen = look(names)
+        seen = look(unit_names(sets))
         bad, want = compare(seen, sets)
     except (Exception, SystemExit, KeyboardInterrupt) as e:
         bad = [f"сверка не выполнена: {type(e).__name__}: {e}"]
@@ -218,7 +249,7 @@ def preflight(go, label, sets):
     now = datetime.datetime.now(datetime.timezone.utc)
     path = os.path.join(folder, f"{label}-{now:%Y%m%dT%H%M%S%f}.json")
     write_new(path, dump({"check": label, "run_id": go["run_id"], "manifest_sha256": go["manifest_sha256"],
-                          "time": now.isoformat(), "result": "STOP" if bad else "MATCH", "problems": bad,
+                          "bootstrap_sha256": BOOT, "time": now.isoformat(), "result": "STOP" if bad else "MATCH", "problems": bad,
                           "expected": want, "seen": seen}))
     if bad:
         write_new(STOP, dump({"check": label, "verdict": "STOP", "run_id": go["run_id"], "evidence": path}))
@@ -229,13 +260,33 @@ def preflight(go, label, sets):
     return seen, path
 
 
-def unchanged(before):
-    """Повторная сверка после проверки: хеши, inode и ctime. ctime меняется и при замене файла с возвратом прежнего."""
-    after = look([])
+def file_sha(path):
+    with open(path, "rb") as f:
+        return sha(f.read())
+
+
+def postflight(c, check, before, sets, path):
+    """Повторная сверка после проверки: файлы, права и действующая конфигурация systemd всех служб.
+
+    ctime меняется и при замене файла с возвратом прежнего. Ошибка чтения или неполный ответ - исключение, то есть
+    неоднозначный итог. Доказательство записывается при любом сравнении, до вывода итога."""
+    after = look(unit_names(sets))
     for state in (before, after):  # содержимое системных папок может меняться, их права - нет
         state["parents"] = {p: [e[k] for k in ("type", "uid", "gid", "mode")] for p, e in state["parents"].items()}
-    parts = ("files", "units", "wsl_conf", "root", "parents", "tools", "frozen_group")
-    return [p for p in parts if before[p] != after[p]]
+    moved = [p for p in ("files", "units", "wsl_conf", "root", "parents", "tools", "frozen_group") if before[p] != after[p]]
+    skip = RESTARTED.get(check, ())
+    changed, restarted = {}, {}
+    for name in before["loaded"]:
+        a, b = before["loaded"][name], after["loaded"][name]
+        for k in a:
+            if a[k] != b[k]:
+                (restarted if k in skip else changed).setdefault(name, {})[k] = [a[k], b[k]]
+    write_new(path, dump({"check": check, "files_changed": moved, "systemd_changed": changed, "systemd_after_restart": restarted,
+                          "units": len(before["loaded"]), "properties": EFFECTIVE, "before": before, "after": after}))
+    c.add("установленная копия не изменилась за время проверки", not moved, moved)
+    c.add("действующая конфигурация systemd не изменилась", not changed if before["loaded"] else None,
+          changed or f"сравнено служб: {len(before['loaded'])}")
+    c.info("состояние после остановки дистрибутива", restarted)
 
 
 def workdir(kind, go):
@@ -579,6 +630,7 @@ def run(check):
     copy, proof = preflight(go, check, sets)
     os.makedirs(os.path.dirname(folder), exist_ok=True)
     os.mkdir(folder)  # повтор с тем же run_id невозможен: прежний результат сохраняется
+    after = os.path.join(folder, "postflight.json")
     c, x = Cases(), {"token": secrets.token_hex(8), "screen": []}
     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
     try:
@@ -590,15 +642,16 @@ def run(check):
         x["screen"].append(dump(c.items))
         git_checks.leaks(c, x["tokens"], x["places"], x["screen"])
     try:
-        moved = unchanged(copy)
-        c.add("установленная копия не изменилась за время проверки", not moved, moved)
+        postflight(c, check, copy, sets, after)
         c.add("комплект Windows не изменился", manifest()[0] == go["manifest_sha256"])
     except (Exception, SystemExit, KeyboardInterrupt) as e:
         c.add("повторная сверка выполнена", None, f"{type(e).__name__}: {e}")
     verdict = c.verdict(())
     write_new(os.path.join(folder, "result.json"), dump({
         "check": check, "run_id": go["run_id"], "manifest_sha256": go["manifest_sha256"], "started": started,
-        "preflight": os.path.basename(proof), "finished": datetime.datetime.now(datetime.timezone.utc).isoformat(), "versions": versions(go),
+        "bootstrap_sha256": BOOT, "preflight": os.path.basename(proof), "preflight_sha256": file_sha(proof),
+        "postflight_sha256": file_sha(after) if os.path.exists(after) else None,
+        "finished": datetime.datetime.now(datetime.timezone.utc).isoformat(), "versions": versions(go),
         "verdict": verdict, "cases": c.items}))
     with open(os.path.join(folder, "result.json"), "rb") as f:
         write_new(os.path.join(folder, "SHA256SUMS"), hashlib.sha256(f.read()).hexdigest() + "  result.json\n")
@@ -640,13 +693,11 @@ def main():
         run(sys.argv[2])
     elif sys.argv[1:] in (["cleanup"], ["cleanup", "--apply"]):
         cleanup("--apply" in sys.argv)
-    elif sys.argv[1:] == ["manifest"]:
-        print(manifest()[0])
     elif sys.argv[1:] in (["installed", "code"], ["installed", "base"]):
         _, path = preflight(approved(), "installed-" + sys.argv[2], None if sys.argv[2] == "code" else ())
         print("Копия совпадает с описью. Доказательство: " + path)
     else:
-        raise SystemExit("Команды: manifest | installed code|base | run <проверка> | cleanup [--apply]")
+        raise SystemExit("Команды: installed code|base | run <проверка> | cleanup [--apply]")
 
 
 if __name__ == "__main__":

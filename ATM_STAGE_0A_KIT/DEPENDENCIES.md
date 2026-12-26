@@ -6,8 +6,8 @@
 
 | Компонент | Версия | SHA-256 |
 |---|---|---|
-| Python, предлагаемый `<PY>` | 3.15.3, SQLite 3.53.4 | `095bd96a1ed7aa196be8dfd6cee4d72b947e833c3688ae48a263dafd95aac88b` |
-| Python, запасной | 3.14.11, SQLite 3.50.4 | `fc50e7da042c5afdf66de615ddeb8aeea12bbfe098edd81b82340dbd9d8d0da6` |
+| Python, `C:\Python315\python.exe` | 3.15.3, SQLite 3.53.4 | `095bd96a1ed7aa196be8dfd6cee4d72b947e833c3688ae48a263dafd95aac88b` |
+| Python, запасной. **Сейчас не допускается:** bootstrap разрешает только 3.15.3 | 3.14.11, SQLite 3.50.4 | `fc50e7da042c5afdf66de615ddeb8aeea12bbfe098edd81b82340dbd9d8d0da6` |
 | Git, `cmd\git.exe` (`git`) | 2.56.1.windows.2 | `eb67dcd0f977339831558d5cbd0e8896c3b3b78eef50f707df403830e2c6e696` |
 | Git, `ucrt64\bin\git.exe` (`git_real`) | 2.56.1.windows.2 | `e7a4965b06aa75ac8f1ed6799e19567c30a268e4f12412e748d162c04414d0f0` |
 | Git, `bin\sh.exe` | из того же набора | `037a82064724a6dd3c4e08ba1901968425699119f1b2e89d185db3ac1e840449` |

@@ -1,6 +1,6 @@
 """Сверка установленной копии. Только чтение: ничего не создаёт, не исправляет и не удаляет.
 
-s0win.py передаёт этот текст в ATM-S0 через stdin и дописывает первой строкой список UNITS. Поэтому копию
+s0win.py передаёт этот текст в ATM-S0 через stdin и дописывает первыми строками UNITS и PROPS. Поэтому копию
 проверяет код из проверенного комплекта Windows, а не код из самой копии. Работает от пользователя nobody.
 """
 import grp
@@ -16,7 +16,6 @@ UNIT_DIRS = ("/etc/systemd/system", "/etc/systemd/system.control", "/run/systemd
              "/run/systemd/transient", "/run/systemd/generator", "/run/systemd/generator.early", "/run/systemd/generator.late",
              "/usr/local/lib/systemd/system", "/usr/lib/systemd/system")
 PARENTS = ("/", "/opt", "/etc", "/etc/systemd", "/etc/systemd/system")
-SHOW = ("Id", "LoadState", "ActiveState", "FragmentPath", "DropInPaths", "NeedDaemonReload")
 
 
 def entry(path):
@@ -48,12 +47,18 @@ def scan(base, keep=lambda rel: True):
     return out
 
 
-def show(units):
-    if not units:
-        return []
-    p = subprocess.run(["/usr/bin/systemctl", "show", "-p", ",".join(SHOW), "--", *units], capture_output=True, text=True,
-                       timeout=60, check=True, stdin=subprocess.DEVNULL)
-    return [dict(line.split("=", 1) for line in block.splitlines()) for block in p.stdout.strip().split("\n\n")]
+def effective(unit):
+    """Действующая конфигурация одной службы из самого systemd. Нет свойства или ответа - ошибка, а не пропуск."""
+    path = "/org/freedesktop/systemd1/unit/" + "".join(
+        ch if ch.isascii() and ch.isalnum() and (i or not ch.isdigit()) else f"_{ord(ch):02x}" for i, ch in enumerate(unit))
+    out = {}
+    for kind in ("Unit", "Socket" if unit.endswith(".socket") else "Service"):
+        p = subprocess.run(["/usr/bin/busctl", "--system", "--json=short", "call", "org.freedesktop.systemd1", path,
+                            "org.freedesktop.DBus.Properties", "GetAll", "s", "org.freedesktop.systemd1." + kind],
+                           capture_output=True, text=True, timeout=20, check=True, stdin=subprocess.DEVNULL)
+        values = json.loads(p.stdout)["data"][0]
+        out.update({k: values[k]["data"] for k in PROPS[kind]})
+    return out
 
 
 def main():
@@ -73,7 +78,7 @@ def main():
         tools[p] = {"path": real, **entry(real)} if os.path.exists(real) else None
     print(json.dumps({
         "distro": os.environ.get("WSL_DISTRO_NAME"), "uid": os.getuid(), "root": entry(ROOT), "files": scan(ROOT),
-        "parents": {p: entry(p) for p in PARENTS}, "wsl_conf": entry("/etc/wsl.conf"), "units": units, "loaded": show(UNITS),
+        "parents": {p: entry(p) for p in PARENTS}, "wsl_conf": entry("/etc/wsl.conf"), "units": units, "loaded": {u: effective(u) for u in UNITS},
         "frozen_group": frozen, "tools": tools}, ensure_ascii=False))
 
 
