@@ -1,12 +1,13 @@
 # ATM — реестр и навигация по документам
 
-**Обновлено:** 26.12.2026  
+**Обновлено:** 27.12.2026  
 **Назначение:** быстрый переход к актуальным документам и явное разделение утверждённых требований, предложений и исторических материалов.  
 **Важно:** наличие документа в репозитории само по себе не означает утверждение, реализацию, испытание или разрешение на запуск.
 
 ## 1. Действующие правила команды
 
-- [README.md](README.md) — общий регламент команды; основной источник организационных правил.
+- [README.md](README.md) — канонический общий регламент для репозитория ATM.
+- [OWNER_DECISIONS_AND_INSTRUCTION_CLARIFICATIONS.md](OWNER_DECISIONS_AND_INSTRUCTION_CLARIFICATIONS.md) — утверждённые решения владельца по неоднозначностям; цикл 3 задания/3 ревью и порядок остановки.
 - [CLAUDE_CODE_TEAM_INSTRUCTIONS.md](CLAUDE_CODE_TEAM_INSTRUCTIONS.md) — роль и ограничения Claude Code.
 - [CODEX_TEAM_INSTRUCTIONS.md](CODEX_TEAM_INSTRUCTIONS.md) — роль и ограничения Codex.
 
@@ -33,7 +34,9 @@
 
 ## 4. Текущая задача по прототипу
 
-- [PROMPT_CLAUDE_PROTOTYPE_DISCOVERY.md](PROMPT_CLAUDE_PROTOTYPE_DISCOVERY.md) — read-only исследование репозитория и подготовка плана минимального прототипа. Не разрешает писать код, устанавливать пакеты или менять систему.
+- Step 1 и Step 2 прототипа завершены и приняты.
+- Step 3 real CLI adapters находится в цикле исправлений после R67; реальный запуск остаётся отключённым.
+- [PROMPT_CLAUDE_FIX_STEP_3_R67.md](https://github.com/2255845/atm/blob/prototype/step3-real-cli/PROMPT_CLAUDE_FIX_STEP_3_R67.md) — текущее задание Claude R68.
 
 ## 5. Закрытый контур Stage 0A — только исторический материал
 
