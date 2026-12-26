@@ -24,7 +24,7 @@
 - [AI_TEAM_MANAGER_ARCHITECTURE_v0.3.11_PROPOSAL.md](AI_TEAM_MANAGER_ARCHITECTURE_v0.3.11_PROPOSAL.md) — предложение, **не утверждено**; не заменяет v0.3.10.
 - [AI_TEAM_MANAGER_v0.3.11_CHANGELOG.md](AI_TEAM_MANAGER_v0.3.11_CHANGELOG.md) — история изменений предложения.
 - [ATM_V0.3.11_IMPLEMENTATION_PLAN.md](ATM_V0.3.11_IMPLEMENTATION_PLAN.md) — план по предложению v0.3.11; не утверждён и не разрешает реализацию.
-- [AI_TEAM_MANAGER_v0.3.11_R22_RESOLUTION_REPORT.md](AI_TEAM_MANAGER_v0.3.11_R22_RESOLUTION_REPORT.md) — исторический отчёт по замечаниям.
+- [ATM_V0.3.11_R22_RESOLUTION_REPORT.md](AI_TEAM_MANAGER_v0.3.11_R22_RESOLUTION_REPORT.md) — исторический отчёт по замечаниям.
 - [ATM_ORCHESTRATOR_NETWORK_ANALYSIS.md](ATM_ORCHESTRATOR_NETWORK_ANALYSIS.md) — анализ сетевого ограничения оркестратора; решение не принято.
 - [AI_TEAM_MANAGER_SECTION_STATUS.md](AI_TEAM_MANAGER_SECTION_STATUS.md) — краткая сводка текущего статуса архитектурных документов и открытых ограничений.
 
