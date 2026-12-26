@@ -1,6 +1,6 @@
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from atm_proto.emulators import ClaudeEmulator, CodexEmulator
@@ -11,8 +11,23 @@ from atm_proto.store import Store
 NOW = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
 
 
-def quota(availability: Availability, **extra) -> Quota:
-    return Quota(availability, NOW, "test fixture", **extra)
+def quota(availability: Availability, after: int = 0, **extra) -> Quota:
+    """An observation made `after` minutes after NOW."""
+    return Quota(availability, NOW + timedelta(minutes=after), "test fixture", **extra)
+
+
+class Counting(ClaudeEmulator):
+    """Returns or raises a prepared outcome and counts the calls."""
+
+    def __init__(self, outcome: object = None, role: Role = Role.CLAUDE) -> None:
+        super().__init__()
+        self.outcome, self.role, self.calls = outcome, role, 0
+
+    def run(self, task):
+        self.calls += 1
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return self.outcome
 
 
 class StoreCase(unittest.TestCase):

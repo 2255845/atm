@@ -2,6 +2,10 @@
 
 Date: 2026-12-26. Executor: Claude Code. Task: `PROMPT_CLAUDE_PROTOTYPE_STEP_1.md`. Base: `main`, commit `e43776c906277354d9fcec436f54a5e072034141`.
 
+> **Added 2026-12-26 after R47.** The text below is the original report and describes the first version. Later changes are in `../r48.md`.
+> - The owner has since decided the policy for unknown quota data. See "Owner policy for real agents" in `README.md`; the question in section 5 is closed.
+> - Section 3 overstates the isolation test. It observes selected Python audit events, is not a sandbox, and does not prove the absence of all file, process or network activity.
+
 **Step 1 works with emulated agents and all 22 of its tests pass.** It has not been independently reviewed. Step 2 has not been started.
 
 ## 1. Files added

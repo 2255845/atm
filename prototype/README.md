@@ -24,7 +24,10 @@ The demo completes one task and shows a second one blocked because no quota data
 | paused | queued, cancelled |
 | completed, failed, cancelled | nothing |
 
-- Only a successful emulator result completes a task. The database also refuses `completed` without a result.
+- `Orchestrator.dispatch` is the only supported way to start and finish a run. The store has no public method for either; underscore methods are internal, which Python does not enforce.
+- Only a valid successful result from the current run completes a task. A wrong result type, a non-Boolean `success` or empty text fails the task and raises an error.
+- An interrupted run can never be finished later, even through the same database connection.
+- The database also refuses `completed` without a result.
 - A status change and its event are written in one transaction. Events cannot be updated or deleted through SQL. Someone who can edit the file can still remove that protection.
 - Times are UTC ISO 8601, for example `2026-01-01T12:00:00.000000+00:00`.
 - The database path is always supplied by the caller. An existing file that is not an ATM prototype database is refused.
@@ -38,6 +41,8 @@ The demo completes one task and shows a second one blocked because no quota data
 
 - A countdown exists only when the caller supplies a reset time and marks it reliable. Otherwise the text is "Recovery time unknown".
 - A passed reset time does not unblock anything. A new observation and an explicit `requeue` are required.
+- The quota is checked before the emulator is looked up. If the quota allows the run but no emulator is registered, `MissingEmulator` is raised and the task stays queued.
+- An observation is refused if it is older than the one held or dated in the future. At equal times it cannot replace a block.
 - Work never moves to the other agent.
 - A run cut off by a crash stays `running`. The caller must pause or cancel it; nothing resumes by itself.
 
@@ -50,4 +55,15 @@ The demo completes one task and shows a second one blocked because no quota data
 - Any caller can requeue or cancel. The prototype does not check that the owner asked for it.
 - Codex is only a second worker here. Review verdicts, review limits and independent review are not modelled.
 
-**Owner decision needed before Step 2:** what a real-agent run should do when quota data is unknown. Until then it is blocked.
+- The isolation test observes selected Python audit events during one successful run of each emulator. It is not a security sandbox and does not prove that there is no file, process or network activity.
+
+## Owner policy for real agents
+
+Decided by the owner after Step 1 was written:
+
+- When quota telemetry is unavailable or unknown, show a warning and require a separate explicit owner approval for **each individual launch**.
+- Without that approval, the launch is blocked.
+- An approval cannot be reused. It does not authorize fallback or another agent.
+- There is no automatic launch and no automatic fallback.
+
+Step 1 has emulators only and no approval mechanism, so unknown quota always blocks here. This policy does not authorize connecting real CLI agents or starting Step 2.

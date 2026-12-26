@@ -46,7 +46,19 @@ class Availability(Enum):
 
 
 class InvalidTransition(Exception):
-    """The requested status change is not allowed from the current status."""
+    """The requested status change is not allowed from the current status or run."""
+
+
+class InvalidResult(Exception):
+    """The emulator returned something other than a valid EmulatorResult."""
+
+
+class MissingEmulator(Exception):
+    """The quota allows the run, but no emulator is registered for the assigned role."""
+
+
+class UnorderedQuota(Exception):
+    """The observation cannot be proven newer than the one already held."""
 
 
 def utc_text(moment: datetime) -> str:
@@ -67,6 +79,10 @@ class Quota:
     reset_is_reliable: bool = False
 
     def __post_init__(self) -> None:
+        for name, kind in (("availability", Availability), ("observed_at", datetime), ("source", str),
+                           ("detail", str), ("reset_at", datetime | None), ("reset_is_reliable", bool)):
+            if not isinstance(getattr(self, name), kind):
+                raise TypeError(f"{name} has the wrong type: {type(getattr(self, name)).__name__}")
         utc_text(self.observed_at)
         if not self.source.strip():
             raise ValueError("a quota observation needs a source")
@@ -104,6 +120,14 @@ class Quota:
 class EmulatorResult:
     success: bool
     text: str
+
+    def check(self) -> None:
+        """Type hints are not enforced at run time, so the values are checked before they are stored."""
+        if type(self.success) is not bool:
+            raise InvalidResult(f"success must be a bool, not {type(self.success).__name__}")
+        if type(self.text) is not str or not self.text.strip():
+            raise InvalidResult("text must be a non-empty string")
+        self.text.encode("utf-8")  # SQLite cannot store lone surrogates
 
 
 @dataclass(frozen=True)

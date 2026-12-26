@@ -35,6 +35,7 @@ SCHEMA = (
 class Store:
     def __init__(self, path: Path) -> None:
         """Open the prototype database at exactly this path. Its folder must already exist."""
+        self._runs: dict[str, int] = {}  # task id -> start event of the run begun by this Store
         exists = path.exists()
         self._db = sqlite3.connect(path, isolation_level=None)
         try:
@@ -77,10 +78,17 @@ class Store:
             self._add_event(task_id, now, None, Status.QUEUED, {"role": role.value})
         return self.get_task(task_id)
 
-    def start(self, task_id: str, details: dict[str, object]) -> Task:
-        return self._change(task_id, Status.RUNNING, details)
+    def _start(self, task_id: str, details: dict[str, object]) -> tuple[Task, int]:
+        """For Orchestrator.dispatch only. Returns the running task and the run number that can finish it."""
+        return self._change(task_id, Status.RUNNING, details), self._runs[task_id]
+
+    def _abandon(self, task_id: str) -> None:
+        """For Orchestrator.dispatch only. The task stays running, but the interrupted run can no longer finish it."""
+        self._runs.pop(task_id, None)
 
     def pause(self, task_id: str, reason: PauseReason, details: dict[str, object] | None = None) -> Task:
+        if details and "reason" in details:
+            raise ValueError("'reason' is reserved for the pause reason")
         return self._change(task_id, Status.PAUSED, {"reason": reason.value, **(details or {})}, pause_reason=reason)
 
     def requeue(self, task_id: str) -> Task:
@@ -89,30 +97,42 @@ class Store:
     def cancel(self, task_id: str) -> Task:
         return self._change(task_id, Status.CANCELLED, {})
 
-    def finish(self, task_id: str, outcome: EmulatorResult) -> Task:
-        """The only way to complete or fail a task; the emulator outcome decides which."""
+    def _finish(self, task_id: str, run: int, outcome: EmulatorResult) -> Task:
+        """For Orchestrator.dispatch only. Completes or fails the task if `run` is still its current run."""
+        outcome.check()
         if outcome.success:
-            return self._change(task_id, Status.COMPLETED, {"result": outcome.text}, result=outcome.text)
-        return self._change(task_id, Status.FAILED, {"error": outcome.text}, error=outcome.text)
+            return self._change(task_id, Status.COMPLETED, {"run": run, "result": outcome.text}, run=run,
+                                result=outcome.text)
+        return self._change(task_id, Status.FAILED, {"run": run, "error": outcome.text}, run=run, error=outcome.text)
 
     def _change(self, task_id: str, to: Status, details: dict[str, object], pause_reason: PauseReason | None = None,
-                result: str | None = None, error: str | None = None) -> Task:
+                run: int | None = None, result: str | None = None, error: str | None = None) -> Task:
         with self._transaction():
             current = self.get_task(task_id).status
             if to not in TRANSITIONS[current]:
                 raise InvalidTransition(f"{current.value} -> {to.value}")
+            if to in (Status.COMPLETED, Status.FAILED):
+                latest = self._db.execute("SELECT max(id) FROM events WHERE task_id = ? AND to_status = ?",
+                                          (task_id, Status.RUNNING.value)).fetchone()[0]
+                if run is None or run != latest or run != self._runs.get(task_id):
+                    raise InvalidTransition(f"run {run} is not the current run")
             now = utc_text(datetime.now(timezone.utc))
             self._db.execute(
                 "UPDATE tasks SET status = ?, pause_reason = ?, result = ?, error = ?, updated_at = ? WHERE id = ?",
                 (to.value, pause_reason.value if pause_reason else None, result, error, now, task_id))
-            self._add_event(task_id, now, current, to, details)
+            event = self._add_event(task_id, now, current, to, details)
+        if to is Status.RUNNING:
+            self._runs[task_id] = event
+        else:
+            self._runs.pop(task_id, None)
         return self.get_task(task_id)
 
     def _add_event(self, task_id: str, at: str, before: Status | None, after: Status,
-                   details: dict[str, object]) -> None:
-        self._db.execute(
+                   details: dict[str, object]) -> int:
+        return self._db.execute(
             "INSERT INTO events(task_id, at, from_status, to_status, details) VALUES(?, ?, ?, ?, ?)",
-            (task_id, at, before.value if before else None, after.value, json.dumps(details, ensure_ascii=False)))
+            (task_id, at, before.value if before else None, after.value, json.dumps(details, ensure_ascii=False))
+        ).lastrowid
 
     def get_task(self, task_id: str) -> Task:
         row = self._db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()

@@ -1,6 +1,6 @@
 import sqlite3
 
-from atm_proto.models import EmulatorResult, Status
+from atm_proto.models import PauseReason, Status
 from atm_proto.store import Store
 
 from .support import StoreCase
@@ -24,7 +24,7 @@ class PersistenceTest(StoreCase):
         before = self.store.get_task(task_id)
         self.raw("CREATE TEMP TRIGGER refuse BEFORE INSERT ON main.events BEGIN SELECT RAISE(ABORT, 'refused'); END")
         with self.assertRaisesRegex(sqlite3.IntegrityError, "refused"):
-            self.store.start(task_id, {})
+            self.store._start(task_id, {})
         with self.assertRaisesRegex(sqlite3.IntegrityError, "refused"):
             self.new_task()
         self.reopen()
@@ -62,4 +62,15 @@ class PersistenceTest(StoreCase):
 
     def test_unknown_task(self):
         with self.assertRaises(KeyError):
-            self.store.finish("missing", EmulatorResult(True, "done"))
+            self.store.cancel("missing")
+
+    def test_pause_reason_cannot_disagree_with_its_event(self):
+        task_id = self.new_task()
+        for reason in ("INTERRUPTED", "OWNER"):
+            with self.assertRaisesRegex(ValueError, "reserved"):
+                self.store.pause(task_id, PauseReason.OWNER, {"reason": reason})
+        self.assertEqual(self.path_of(task_id), ["queued"])
+        self.store.pause(task_id, PauseReason.OWNER, {"note": "kept"})
+        self.reopen()
+        self.assertIs(self.store.get_task(task_id).pause_reason, PauseReason.OWNER)
+        self.assertEqual(self.store.events(task_id)[-1].details, {"reason": "OWNER", "note": "kept"})
