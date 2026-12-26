@@ -18,7 +18,7 @@
 
 При подготовке v0.3.2 система не менялась, CLI агентов, Git и испытания безопасности не запускались. Читались документы, официальные страницы и справка, установленная вместе с Git 2.56.1. Контрольные хеши рассчитаны в памяти. **Ни одна мера безопасности этим не подтверждена.**
 
-Сопутствующие документы: `ATM_V0.3.11_IMPLEMENTATION_PLAN.md`, `ATM_V0.3.11_R22_RESOLUTION_REPORT.md`, `AI_TEAM_MANAGER_v0.3.11_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.10_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.9_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.8_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.7_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.6_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.5_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.4_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.3_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.2_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.2_OPEN_QUESTIONS.md`.
+Сопутствующие документы: `ATM_V0.3.11_IMPLEMENTATION_PLAN.md`, `ATM_V0.3.11_R22_RESOLUTION_REPORT.md`, `AI_TEAM_MANAGER_v0.3.11_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.10_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.9_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.8_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.7_CHANGELOG.md`, `AI_TEAM_MANAGER_v0.3.2_OPEN_QUESTIONS.md`.
 
 **Статус и правила применения** [В]
 
