@@ -50,7 +50,7 @@ The demo completes one task and shows a second one blocked because no quota data
 - Any caller can requeue or cancel. The prototype does not check that the owner asked for it.
 - Codex is only a second worker here. Review verdicts, review limits and independent review are not modelled.
 
-**Owner decision needed before Step 2:** what a real-agent run should do when quota data is unknown. Until then it is blocked.
+**Historical note:** the owner decision required before Step 2 was subsequently made. Step 2 and Step 3 status is maintained in the repository-root `AI_TEAM_MANAGER_SECTION_STATUS.md`; this Step 1 baseline note must not be read as the current project status.
 
 
 ## Team instructions and review-cycle policy
