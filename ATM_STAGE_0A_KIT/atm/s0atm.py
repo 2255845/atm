@@ -16,6 +16,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import directives  # noqa: E402
 import fp2_atm  # noqa: E402
 import payload  # noqa: E402
 import units  # noqa: E402
@@ -79,11 +80,13 @@ def attempt_job(sock, case, **kw):
         return None, type(e).__name__
 
 
-def service(sock, case, timeout=120, **kw):
-    """Один запуск до конца. Возвращает (данные, сообщение result, ready)."""
+def service(sock, case, timeout=120, watch=None, **kw):
+    """Один запуск до конца. Возвращает (данные, сообщение result, ready). watch вызывается, пока экземпляр работает."""
     job, why = attempt_job(sock, case, **kw)
     if job is None:
         return None, {"status": why}, None
+    if watch and job.recv() and job.ready:
+        watch(job.ready)
     res = job.finish(timeout)
     job.close()
     if job.ready:
@@ -182,7 +185,8 @@ def config(c, arg):
         elif "=" in line and not line.startswith("#"):
             k, v = line.split("=", 1)
             got[section + "." + k] = v
-    for k in ("interop.enabled", "interop.appendwindowspath", "automount.enabled", "automount.mountfstab"):
+    for k in ("interop.enabled", "interop.appendwindowspath", "automount.enabled", "automount.mountfstab",
+              "gpu.enabled"):
         c.add("настройка " + k, got.get(k) == "false", got.get(k))
     for name, a in payload.probes_03(arg["token"]).items():
         denied(c, "interop: " + name, a)
@@ -378,9 +382,10 @@ def network(c, arg):
                 c.add("контроль " + name, True if a["reached"] else None, a["why"])
             else:
                 c.add("контроль " + name, True if a["reached"] else None, a["why"])
+        # Решение Б: контрольных слушателей по IP нет, поэтому итог 0.7 всегда неоднозначный
         for name in ("internet", "windows", "peer", "loopback"):
             if name not in arg["targets"]:
-                c.add("контроль IP " + name, None, "адрес не разрешён или недоступен")
+                c.add("контроль IP " + name, None, "положительного контроля нет")
         for role in units.ROLES:
             data, res, ready = service(role, "net", targets=arg["targets"])
             if data is None:
@@ -450,7 +455,15 @@ def normalized(obs):
 def combined(c, arg):
     """Решение В3: только защита службы и runner. Ограничения CLI не проверяются."""
     role = arg["role"]
-    data, res, ready = service(role, "full", token=arg["token"], targets=arg["targets"], timeout=300)
+    seen = []
+
+    def watch(r):
+        running = effective(r["cgroup"].rsplit("/", 1)[-1])
+        seen.append((identity(role, running, r), config_only(running)))
+
+    data, res, ready = service(role, "full", token=arg["token"], targets=arg["targets"], timeout=300, watch=watch)
+    c.add("запущена рабочая служба", True if seen and seen[0][0]["ok"] else None, seen[0][0] if seen else res)
+    c.info("действующая конфигурация", seen[0][1] if seen else None)
     if data is None:
         c.add("полная конфигурация", False if ready else None, res)
         return
@@ -462,25 +475,84 @@ def combined(c, arg):
     c.skip_0b("инструменты и sandbox CLI", "проверки 0.15-0.18 с настоящими CLI")
 
 
+def bus_path(unit):
+    """Путь объекта systemd: всё, кроме латинских букв и цифр, кодируется как _xx."""
+    return "/org/freedesktop/systemd1/unit/" + "".join(
+        ch if ch.isascii() and ch.isalnum() and (i or not ch.isdigit()) else f"_{ord(ch):02x}" for i, ch in enumerate(unit))
+
+
+def effective(unit):
+    """Действующая конфигурация из самого systemd, а не текст файла. Параметры защиты берутся через D-Bus:
+    systemctl show печатает не все сложные значения."""
+    p = subprocess.run(["/usr/bin/systemctl", "show", "-p", ",".join(directives.IDENTITY), "--", unit], capture_output=True,
+                       text=True, timeout=20, check=True)
+    out = dict(line.split("=", 1) for line in p.stdout.splitlines())
+    p = subprocess.run(["/usr/bin/busctl", "--system", "--json=short", "call", "org.freedesktop.systemd1", bus_path(unit),
+                        "org.freedesktop.DBus.Properties", "GetAll", "s", "org.freedesktop.systemd1.Service"],
+                       capture_output=True, text=True, timeout=20, check=True)
+    values = json.loads(p.stdout)["data"][0]
+    missing = [k for k in directives.PROPS if k not in values]
+    if missing:
+        raise RuntimeError("systemd не сообщил свойства: " + ", ".join(missing))
+    return {**out, **{k: json.dumps(values[k]["data"], sort_keys=True) for k in directives.PROPS}}
+
+
+def identity(sock, seen, ready):
+    """Доказательство, что конфигурация прочитана у запущенного экземпляра этого файла службы."""
+    want = {"LoadState": "loaded", "ActiveState": "active", "FragmentPath": f"/etc/systemd/system/atm-{sock}@.service",
+            "DropInPaths": "", "NeedDaemonReload": "no", "InvocationID": ready["invocation_id"], "ControlGroup": ready["cgroup"]}
+    wrong = {k: seen.get(k, "") for k in want if seen.get(k, "") != want[k]}
+    return {"ok": not wrong, "invocation_id": ready["invocation_id"], "unit": ready["cgroup"].rsplit("/", 1)[-1], "отличия": wrong}
+
+
+def config_only(seen):
+    return {p: seen[p] for p in directives.PROPS}
+
+
+def observed(sock):
+    """Конфигурация до запуска, у запущенного экземпляра и наблюдение из того же экземпляра. Либо (None, причина)."""
+    before = effective(f"atm-{sock}@s0probe.service")
+    if before.get("DropInPaths") or before.get("NeedDaemonReload") != "no" or before.get("LoadState") != "loaded":
+        return None, "до запуска служба загружена не из ожидаемого файла"
+    job, why = attempt_job(sock, "observe")
+    if job is None:
+        return None, why
+    if not job.recv() or not job.ready:
+        job.close()
+        return None, "нет ready"
+    ready = job.ready
+    running = effective(ready["cgroup"].rsplit("/", 1)[-1])
+    res = job.finish(60)
+    job.close()
+    wait_empty(ready["cgroup"], 40)
+    if not res or res["status"] != "SUCCEEDED":
+        return None, res or "нет результата"
+    return {"obs": normalized(json.loads(res["out"])), "before": config_only(before), "running": config_only(running),
+            "identity": identity(sock, running, ready)}, None
+
+
 def removals(c, arg):
     role = arg["role"]
-    base, res, _ = service(role, "observe")
-    again, _, _ = service(role, "observe")
-    if base is None or again is None or normalized(base) != normalized(again):
-        c.add("наблюдение устойчиво", None, res)
+    base, why = observed(role)
+    again, why2 = observed(role)
+    if base is None or again is None or base["obs"] != again["obs"] or base["running"] != again["running"]:
+        c.add("наблюдение устойчиво", None, [why, why2])
         return
-    c.add("наблюдение устойчиво", True)
-    want = normalized(base)
+    c.add("наблюдение устойчиво", True, base["identity"])
+    configs = {"рабочая служба": {k: base[k] for k in ("before", "running")}}
+    c.info("наблюдения рабочей службы", base["obs"])
     for i, line in enumerate(units.protective(role)):
-        got, res, ready = service(f"s0-{role}-v{i:02d}", "observe")
-        name = f"удалено: {line.split('=')[0]}"
+        directive, sock = line.split("=")[0], f"s0-{role}-v{i:02d}"
+        name = "удалено: " + directive
+        got, why = observed(sock)
         if got is None:
-            c.add(name, None, {"служба": res, "ready": bool(ready)})
+            c.add(name, None, {"вариант": sock, "почему": why})
             continue
-        now = normalized(got)
-        diff = [k for k in want if want[k] != now.get(k)]
-        # Без изменения поведения удаление видно только по тексту службы. До решения владельца это неоднозначно
-        c.add(name, True if diff else None, diff or "поведение не изменилось; отличается только файл службы")
+        configs[sock] = {k: got[k] for k in ("before", "running")}
+        ok, detail = directives.judge(directive, base, got)
+        c.add(name, ok, {"вариант": sock, **detail})
+        c.info("наблюдения без " + directive, got["obs"])
+    c.info("действующие конфигурации systemd", configs)
 
 
 # ---------- 0.11, 0.12 ----------

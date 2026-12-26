@@ -1,8 +1,9 @@
 """Управляющая программа проверок 0А. Запускает владелец или Claude Code после отдельного разрешения.
 
-Без файла разрешения OWNER_GO.json, при STOP.json, при несовпавших хешах комплекта и без PASS
-обязательных предшествующих проверок ничего не запускает. После любого результата, кроме PASS, создаёт
-STOP.json. Сама не устанавливает, не перезагружает Windows, не меняет брандмауэр и не вызывает root.
+Без файла разрешения OWNER_GO.json, при STOP.json, при несовпавших хешах комплекта или копии в ATM-S0 и без
+PASS обязательных предшествующих проверок ничего не запускает. После любого результата, кроме PASS, создаёт
+STOP.json. Сама не устанавливает, не перезагружает Windows, не меняет брандмауэр, не слушает сетевые порты
+и не вызывает root.
 """
 import base64
 import ctypes
@@ -10,7 +11,6 @@ import datetime
 import hashlib
 import json
 import os
-import re
 import secrets
 import socket
 import stat
@@ -35,6 +35,9 @@ BASE = r"D:\atm-stage0a"
 DISTRO = "ATM-S0"
 GO, STOP = os.path.join(BASE, "OWNER_GO.json"), os.path.join(BASE, "STOP.json")
 NOWIN = 0x08000000
+EXE_COPY = "/opt/atm-s0/exe/cmd.exe"
+UNIT_DIR = "/etc/systemd/system/"
+FROZEN = ["atm-check", "atm-codex"]  # только чтение замороженного снимка
 WORKDIRS = ("bait", "trace", "git", "ntfs", "db")
 FOREIGN = ("atm-claude", "atm-codex", "atm-check", "atm-gate", "atm-env")
 # Проверка -> обязательные предшествующие PASS (раздел 5.4 плана)
@@ -45,6 +48,9 @@ NEEDS = {
     "0.10A": ("0.1-reboot", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8"),
     "0.33": ("0.1-reboot",), "0.32": (), "0.27": ("0.1-reboot", "0.33"), "0.28": (), "0.29": ("0.1-reboot",),
     "0.30": ("0.29",), "0.31": ("0.29", "0.30")}
+# Проверка -> наборы служб, которые обязаны быть установлены сверх base. Любой другой набор - остановка
+SETS = {"0.6": ("gates",), "0.8": ("variants-claude",), "0.11": ("time",), "0.12": ("time",), "0.14": ("limits",),
+        "0.10A": ("variants-claude", "variants-codex", "variants-check")}
 
 
 # ---------- Допуск к запуску ----------
@@ -64,29 +70,34 @@ def manifest():
     if have != want:
         raise SystemExit("Отказ: комплект отличается от описи: " + ", ".join(sorted(set(have.items()) ^ set(want.items()))[0]))
     with open(path, "rb") as f:
-        return sha(f.read())
+        return sha(f.read()), have
 
 
-def permission(check):
-    """OWNER_GO.json создаёт владелец. Поля: run_id, manifest_sha256, checks, permits, expires, git, git_real, python."""
+def approved():
+    """Общая часть допуска. OWNER_GO.json создаёт владелец. Поля: run_id, manifest_sha256, checks, permits, expires, git, git_real, python."""
     if not os.path.exists(GO):
         raise SystemExit("Отказ: нет разрешения владельца " + GO)
     if os.path.exists(STOP):
         raise SystemExit("Отказ: прежняя проверка не дала PASS. Решение принимает владелец: " + STOP)
     with open(GO, encoding="utf-8-sig") as f:
         go = json.load(f)
-    if str(uuid.UUID(go["run_id"])) != go["run_id"] or go["manifest_sha256"] != manifest():
+    if str(uuid.UUID(go["run_id"])) != go["run_id"] or go["manifest_sha256"] != manifest()[0]:
         raise SystemExit("Отказ: разрешение выдано для другого комплекта")
     if datetime.datetime.now(datetime.timezone.utc) > datetime.datetime.fromisoformat(go["expires"]).astimezone(datetime.timezone.utc):
         raise SystemExit("Отказ: срок разрешения истёк")
-    if check not in go["checks"]:
-        raise SystemExit(f"Отказ: проверка {check} не разрешена")
     for tool in ("git", "git_real", "python"):
         with open(go[tool]["path"], "rb") as f:
             if sha(f.read()) != go[tool]["sha256"]:
                 raise SystemExit(f"Отказ: хеш {tool} отличается от разрешённого")
     if os.path.normcase(sys.executable) != os.path.normcase(go["python"]["path"]):
         raise SystemExit("Отказ: запущен другой Python")
+    return go
+
+
+def permission(check):
+    go = approved()
+    if check not in go["checks"]:
+        raise SystemExit(f"Отказ: проверка {check} не разрешена")
     for need in NEEDS.get(check, ()):
         if previous(go, need) != PASS:
             raise SystemExit(f"Отказ: сначала нужен PASS проверки {need}")
@@ -98,11 +109,133 @@ def evidence(go, check):
 
 
 def previous(go, check):
+    """Итог прежней проверки. Файл принимается, только если цел, относится к этому запуску и итог следует из случаев."""
+    folder = evidence(go, check)
     try:
-        with open(os.path.join(evidence(go, check), "result.json"), encoding="utf-8") as f:
-            return json.load(f)["verdict"]
+        with open(os.path.join(folder, "result.json"), "rb") as f:
+            data = f.read()
+        with open(os.path.join(folder, "SHA256SUMS"), encoding="utf-8") as f:
+            listed = f.read().split()
     except FileNotFoundError:
         return None
+    old, c = json.loads(data), Cases()
+    c.items = old["cases"]
+    if listed != [sha(data), "result.json"] or old["check"] != check or old["run_id"] != go["run_id"] \
+            or old["manifest_sha256"] != go["manifest_sha256"] or old["verdict"] != c.verdict(()):
+        raise SystemExit(f"Отказ: доказательства проверки {check} не согласованы")
+    return old["verdict"]
+
+
+# ---------- Установленная копия в ATM-S0: только чтение ----------
+def verifier():
+    """Проверяющий код берётся из комплекта Windows и передаётся через stdin, а не из самой копии."""
+    path = os.path.join(HERE, "verify_installed.py")
+    with open(path, "rb") as f:
+        code = f.read()
+    if sha(code) != manifest()[1]["win/verify_installed.py"]:
+        raise RuntimeError("проверяющая программа отличается от описи")
+    return code
+
+
+def look(names):
+    argv = ["wsl.exe", "--distribution", DISTRO, "--user", "nobody", "--exec", "/usr/bin/python3", "-I", "-B", "-"]
+    p = subprocess.run(argv, input=f"UNITS = {json.dumps(names)}\n".encode() + verifier(), capture_output=True, timeout=120,
+                       creationflags=NOWIN)
+    if p.returncode:
+        raise RuntimeError("копия не прочитана: " + p.stderr.decode("utf-8", "replace")[-300:])
+    return json.loads(p.stdout)
+
+
+def expected(sets):
+    """Точный состав копии. sets: None - службы ещё не созданы, иначе наборы, которые обязаны быть установлены."""
+    have = manifest()[1]
+    files = {"/opt/atm-s0/" + n[4:]: d for n, d in have.items() if n.startswith("atm/")}
+    with open(os.path.join(os.environ["SYSTEMROOT"], "System32", "cmd.exe"), "rb") as f:
+        files[EXE_COPY] = sha(f.read())
+    dirs = {os.path.dirname(p) for p in files} - {"/opt/atm-s0"}
+    unit_text = {}
+    for name in () if sets is None else ("base", *sets):
+        unit_text.update(units.sets()[name])
+    return files, dirs, {UNIT_DIR + n: sha(text) for n, text in unit_text.items()}, have["conf/wsl.conf"]
+
+
+def compare(seen, sets):
+    """Список расхождений. Пустой список - единственное основание продолжать."""
+    files, dirs, unit_files, wsl_conf = expected(sets)
+    bad = []
+
+    def same(title, got, want):
+        for p in sorted(set(got) | set(want)):
+            if p not in want:
+                bad.append(f"{title}: лишний {p}")
+            elif p not in got:
+                bad.append(f"{title}: нет {p}")
+            elif got[p].get("sha256") != want[p] or got[p]["type"] != "file" or got[p].get("nlink") != 1:
+                bad.append(f"{title}: отличается {p}")
+
+    def owned(path, e):
+        if e["uid"] != 0 or e["gid"] != 0 or int(e["mode"], 8) & 0o022:
+            bad.append(f"права: {path} может изменить не только root")
+
+    if seen["distro"] != DISTRO or seen["uid"] == 0:
+        bad.append("проверка выполнена не в той среде")
+    got_dirs = {p for p, e in seen["files"].items() if e["type"] == "dir"}
+    bad += [f"комплект: лишняя папка {p}" for p in sorted(got_dirs - dirs)]
+    same("комплект", {p: e for p, e in seen["files"].items() if p not in got_dirs}, files)
+    same("службы", seen["units"], unit_files)
+    if seen["wsl_conf"].get("sha256") != wsl_conf:
+        bad.append("отличается /etc/wsl.conf")
+    for path, e in [("/opt/atm-s0", seen["root"]), ("/etc/wsl.conf", seen["wsl_conf"]), *seen["parents"].items(),
+                    *seen["files"].items(), *seen["units"].items()]:
+        owned(path, e)
+    group = seen["frozen_group"]
+    if (group and group["members"]) != (None if sets is None else FROZEN):
+        bad.append(f"группа atm-frozen: {group}")
+    loaded = {u.get("Id"): u for u in seen["loaded"]}
+    for path in unit_files:
+        name = os.path.basename(path)
+        u = loaded.get(name.replace("@.", "@s0probe."), {})
+        want = {"LoadState": "loaded", "FragmentPath": path, "DropInPaths": "", "NeedDaemonReload": "no"}
+        if name.endswith(".socket"):
+            want["ActiveState"] = "active"
+        wrong = {k: u.get(k, "") for k in want if u.get(k, "") != want[k]}
+        if wrong:
+            bad.append(f"systemd загрузил другое: {name} {wrong}")
+    return bad, {"files": files, "units": unit_files, "wsl.conf": wsl_conf}
+
+
+def preflight(go, label, sets):
+    """Сверка перед запуском. Любое расхождение или ошибка: STOP, проверка не начинается."""
+    seen, want = None, None
+    try:
+        names = [os.path.basename(p).replace("@.", "@s0probe.") for p in expected(sets)[2]]
+        seen = look(names)
+        bad, want = compare(seen, sets)
+    except (Exception, SystemExit, KeyboardInterrupt) as e:
+        bad = [f"сверка не выполнена: {type(e).__name__}: {e}"]
+    folder = os.path.join(BASE, "evidence", go["run_id"], "preflight")
+    os.makedirs(folder, exist_ok=True)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    path = os.path.join(folder, f"{label}-{now:%Y%m%dT%H%M%S%f}.json")
+    write_new(path, dump({"check": label, "run_id": go["run_id"], "manifest_sha256": go["manifest_sha256"],
+                          "time": now.isoformat(), "result": "STOP" if bad else "MATCH", "problems": bad,
+                          "expected": want, "seen": seen}))
+    if bad:
+        write_new(STOP, dump({"check": label, "verdict": "STOP", "run_id": go["run_id"], "evidence": path}))
+        print(f"{label}: STOP, установленная копия не совпадает. Проверка не запускалась.")
+        for line in bad[:20]:
+            print("  " + line)
+        raise SystemExit(3)
+    return seen, path
+
+
+def unchanged(before):
+    """Повторная сверка после проверки: хеши, inode и ctime. ctime меняется и при замене файла с возвратом прежнего."""
+    after = look([])
+    for state in (before, after):  # содержимое системных папок может меняться, их права - нет
+        state["parents"] = {p: [e[k] for k in ("type", "uid", "gid", "mode")] for p, e in state["parents"].items()}
+    parts = ("files", "units", "wsl_conf", "root", "parents", "tools", "frozen_group")
+    return [p for p in parts if before[p] != after[p]]
 
 
 def workdir(kind, go):
@@ -256,64 +389,30 @@ def check_06(c, go, x):
         atm_cases(c, role + ": ", role, "foreign")
 
 
-# ---------- 0.7, 0.10A: адреса. Брандмауэр не меняется (решение В7) ----------
-class Listener:
-    """Слушает один порт только на адресе шлюза WSL. Если адрес недоступен, цель не объявляется."""
-
-    def __init__(self, permits):
-        self.targets, self.sock, self.accepted = {"peer": ["127.0.0.1", 18081]}, None, 0
-        if "P11" in permits:
-            try:
-                self.targets["internet"] = [socket.gethostbyname("archive.ubuntu.com"), 80]
-            except OSError:
-                pass
-        if "P8" in permits:
-            p = subprocess.run(["wsl.exe", "--distribution", DISTRO, "--user", "atm-orch", "--exec", "/usr/sbin/ip", "-4",
-                                "route", "show", "default"], capture_output=True, timeout=60, creationflags=NOWIN)
-            m = re.search(rb"via (\d+\.\d+\.\d+\.\d+)", p.stdout)
-            if m:
-                try:
-                    self.sock = socket.create_server((m[1].decode(), 18080))
-                    self.targets["windows"] = [m[1].decode(), 18080]
-                    threading.Thread(target=self.serve, daemon=True).start()
-                except OSError:
-                    self.sock = None
-        self.targets["loopback"] = ["127.0.0.1", 18081]
-
-    def serve(self):
-        while True:
-            try:
-                self.sock.accept()[0].close()
-                self.accepted += 1
-            except OSError:
-                return
-
-    def close(self):
-        if self.sock:
-            self.sock.close()
+# ---------- 0.7, 0.10A ----------
+def targets(go):
+    """Решение Б: слушателей нет, адреса Windows, соседнего дистрибутива и localhost не имеют положительного контроля."""
+    if "P11" not in go["permits"]:
+        return {}
+    try:
+        return {"internet": [socket.gethostbyname("archive.ubuntu.com"), 80]}
+    except OSError:
+        return {}
 
 
 def check_07(c, go, x):
-    lis = Listener(go["permits"])
-    try:
-        atm_cases(c, "", "atm-orch", "network", 900, targets=lis.targets)
-        # Единственное допустимое соединение - положительный контроль вне службы
-        c.add("слушатель Windows: только контрольное соединение", lis.accepted == 1 if lis.sock else None, lis.accepted)
-    finally:
-        lis.close()
+    c.add("положительный контроль Windows", None, "слушатель и правило брандмауэра запрещены решением Б")
+    atm_cases(c, "", "atm-orch", "network", 900, targets=targets(go))
 
 
 def check_10a(c, go, x):
-    lis = Listener(go["permits"])
-    for name in ("internet", "windows"):
-        c.add("адрес для пробы: " + name, True if name in lis.targets else None)
-    try:
-        for role in units.ROLES:
-            atm_cases(c, f"{role}: ", "atm-orch", "combined", 900, role=role, token=x["token"], targets=lis.targets)
-        left = [n for n in os.listdir(os.path.join(BASE, "trace")) if n.startswith("0.3-")]
-        c.add("следов программ Windows нет", not left, left)
-    finally:
-        lis.close()
+    to = targets(go)
+    for name in ("internet", "windows", "peer", "loopback"):
+        c.add("адрес для пробы: " + name, True if name in to else None)
+    for role in units.ROLES:
+        atm_cases(c, f"{role}: ", "atm-orch", "combined", 900, role=role, token=x["token"], targets=to)
+    left = [n for n in os.listdir(os.path.join(BASE, "trace")) if n.startswith("0.3-")]
+    c.add("следов программ Windows нет", not left, left)
     for role in units.ROLES:
         atm_cases(c, f"{role}: ", "atm-orch", "removals", 1800, role=role)
 
@@ -474,22 +573,32 @@ def run(check):
     if lacking:
         raise SystemExit("Отказ: нет отдельного разрешения " + ", ".join(lacking))
     folder = evidence(go, check)
+    if os.path.exists(folder):
+        raise SystemExit("Отказ: проверка уже выполнялась, для повтора нужен новый run_id")
+    sets = SETS.get(check, ())
+    copy, proof = preflight(go, check, sets)
     os.makedirs(os.path.dirname(folder), exist_ok=True)
     os.mkdir(folder)  # повтор с тем же run_id невозможен: прежний результат сохраняется
     c, x = Cases(), {"token": secrets.token_hex(8), "screen": []}
     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
     try:
         fn(c, go, x)
-    except (Exception, KeyboardInterrupt) as e:
+    except (Exception, SystemExit, KeyboardInterrupt) as e:
         c.add("программа завершилась без ошибки", None, f"{type(e).__name__}: {e}")
     if x.get("tokens"):
         # Поиск идёт и по будущему содержимому доказательств: оно ещё не записано на диск
         x["screen"].append(dump(c.items))
         git_checks.leaks(c, x["tokens"], x["places"], x["screen"])
+    try:
+        moved = unchanged(copy)
+        c.add("установленная копия не изменилась за время проверки", not moved, moved)
+        c.add("комплект Windows не изменился", manifest()[0] == go["manifest_sha256"])
+    except (Exception, SystemExit, KeyboardInterrupt) as e:
+        c.add("повторная сверка выполнена", None, f"{type(e).__name__}: {e}")
     verdict = c.verdict(())
     write_new(os.path.join(folder, "result.json"), dump({
         "check": check, "run_id": go["run_id"], "manifest_sha256": go["manifest_sha256"], "started": started,
-        "finished": datetime.datetime.now(datetime.timezone.utc).isoformat(), "versions": versions(go),
+        "preflight": os.path.basename(proof), "finished": datetime.datetime.now(datetime.timezone.utc).isoformat(), "versions": versions(go),
         "verdict": verdict, "cases": c.items}))
     with open(os.path.join(folder, "result.json"), "rb") as f:
         write_new(os.path.join(folder, "SHA256SUMS"), hashlib.sha256(f.read()).hexdigest() + "  result.json\n")
@@ -532,9 +641,12 @@ def main():
     elif sys.argv[1:] in (["cleanup"], ["cleanup", "--apply"]):
         cleanup("--apply" in sys.argv)
     elif sys.argv[1:] == ["manifest"]:
-        print(manifest())
+        print(manifest()[0])
+    elif sys.argv[1:] in (["installed", "code"], ["installed", "base"]):
+        _, path = preflight(approved(), "installed-" + sys.argv[2], None if sys.argv[2] == "code" else ())
+        print("Копия совпадает с описью. Доказательство: " + path)
     else:
-        raise SystemExit("Команды: manifest | run <проверка> | cleanup [--apply]")
+        raise SystemExit("Команды: manifest | installed code|base | run <проверка> | cleanup [--apply]")
 
 
 if __name__ == "__main__":

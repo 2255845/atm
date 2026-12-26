@@ -90,8 +90,10 @@ def forked(fn):
     os.close(w)
     with os.fdopen(r, "rb") as f:
         data = f.read()
-    os.waitpid(pid, 0)
-    return json.loads(data) if data else {"reached": None, "why": "нет ответа"}
+    _, status = os.waitpid(pid, 0)
+    if data:
+        return json.loads(data)
+    return {"reached": None, "why": signal.Signals(os.WTERMSIG(status)).name if os.WIFSIGNALED(status) else "нет ответа"}
 
 
 def unshare(names):
@@ -338,20 +340,21 @@ def observe():
     persona = yes("изменено") if old != -1 else no(errno.errorcode.get(ctypes.get_errno(), "?"))
     if old != -1:
         LIBC.personality(old)
-    # perf_event_open(NULL) ничего не создаёт: без фильтра EFAULT, с фильтром EPERM (x86-64)
-    ctypes.set_errno(0)
-    LIBC.syscall(298, None, 0, -1, -1, 0)
-    filtered = errno.errorcode.get(ctypes.get_errno(), "?")
+    # perf_event_open(NULL) ничего не создаёт: без фильтра EFAULT, с фильтром EPERM (x86-64).
+    # Без SystemCallErrorNumber вызов завершает процесс, поэтому проба идёт в дочернем
+    def perf():
+        ctypes.set_errno(0)
+        return syscall(LIBC.syscall(298, None, 0, -1, -1, 0))
+
     return {
         "no_new_privs": status.get("NoNewPrivs"), "cap_bnd": status.get("CapBnd"), "seccomp": status.get("Seccomp"),
         "mounts": mounts, "uid_map": open("/proc/self/uid_map").read().split(),
         "ns": {n: os.readlink("/proc/self/ns/" + n) for n in ("net", "ipc", "mnt", "user")},
         "interfaces": sorted(l.split(":")[0].strip() for l in open("/proc/self/net/dev") if ":" in l),
         "proc_sys": os.path.exists("/proc/sys/kernel"), "pid1": os.path.exists("/proc/1/status"),
-        "suid": forked(suid), "personality": persona, "filtered_syscall": filtered,
-        "net_ns": forked(lambda: unshare(["user", "net"])),
+        "suid": forked(suid), "personality": persona, "filtered_syscall": forked(perf),
+        "uts_ns": forked(lambda: unshare(["user", "uts"])), "dev_shm": os.access("/dev/shm", os.W_OK | os.X_OK),
         "af_netlink": family(socket.AF_NETLINK), "devices": sorted(os.listdir("/dev")),
-        "limits": {k: status.get(k) for k in ("Threads",)},
     }
 
 
@@ -531,6 +534,7 @@ def main():
         out = probes_04()
     elif case == "observe":
         out = observe()
+        time.sleep(5)  # за это время снаружи читается конфигурация именно этого запущенного экземпляра
     elif case == "bwrap":
         out = bubblewrap()
     elif case == "ns":
