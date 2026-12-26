@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 
 from atm_proto.models import (RECOVERY_UNKNOWN, Availability, EmulatorResult, PauseReason, Quota, Role, Status,
                               UnorderedQuota)
@@ -130,3 +130,88 @@ class QuotaTest(StoreCase):
                      lambda: quota(Availability.AVAILABLE, reset_at=datetime(2026, 1, 1))):
             with self.assertRaises(ValueError):
                 make()
+
+
+class FallBack(tzinfo):
+    """UTC-4 until 02:00 on 2025-11-02, then the clock goes back one hour to UTC-5. Needs no timezone database."""
+
+    def utcoffset(self, moment):
+        wall = moment.replace(tzinfo=None, fold=0)
+        repeated = datetime(2025, 11, 2, 1) <= wall < datetime(2025, 11, 2, 2)
+        winter = moment.fold == 1 if repeated else wall >= datetime(2025, 11, 2, 2)
+        return timedelta(hours=-5 if winter else -4)
+
+    def dst(self, moment):
+        return self.utcoffset(moment) + timedelta(hours=5)
+
+    def tzname(self, moment):
+        return "fall-back"
+
+
+ZONE = FallBack()  # shared: Python compares wall clocks when both datetimes hold the same tzinfo object
+EARLIER = datetime(2025, 11, 2, 1, 50, fold=0, tzinfo=ZONE)  # 05:50 UTC
+LATER = datetime(2025, 11, 2, 1, 10, fold=1, tzinfo=ZONE)  # 06:10 UTC
+
+
+class TimezoneTest(StoreCase):
+    def observed(self, availability: Availability, at: datetime, **extra) -> Quota:
+        return Quota(availability, at, "test fixture", **extra)
+
+    def test_fixture_reproduces_the_wall_clock_trap(self):
+        self.assertGreater(EARLIER, LATER)
+        self.assertEqual(EARLIER.astimezone(timezone.utc), datetime(2025, 11, 2, 5, 50, tzinfo=timezone.utc))
+        self.assertEqual(LATER.astimezone(timezone.utc), datetime(2025, 11, 2, 6, 10, tzinfo=timezone.utc))
+
+    def test_stale_available_across_the_fold_is_refused_and_dispatch_stays_blocked(self):
+        emulators = [Counting(EmulatorResult(True, "done"), role) for role in Role]
+        orchestrator = Orchestrator(self.store, emulators)
+        held = self.observed(Availability.CONFIRMED_EXHAUSTED, LATER)
+        orchestrator.set_quota(Role.CLAUDE, held)
+        with self.assertRaises(UnorderedQuota):
+            orchestrator.set_quota(Role.CLAUDE, self.observed(Availability.AVAILABLE, EARLIER))
+        self.assertIs(orchestrator.quota(Role.CLAUDE), held)
+        task = orchestrator.dispatch(self.new_task())
+        self.assertEqual((task.status, task.pause_reason), (Status.PAUSED, PauseReason.CONFIRMED_EXHAUSTED))
+        self.assertEqual([emulator.calls for emulator in emulators], [0, 0])
+
+    def test_newer_block_across_the_fold_is_accepted(self):
+        orchestrator = Orchestrator(self.store, [])
+        orchestrator.set_quota(Role.CLAUDE, self.observed(Availability.AVAILABLE, EARLIER))
+        orchestrator.set_quota(Role.CLAUDE, self.observed(Availability.CONFIRMED_EXHAUSTED, LATER))
+        self.assertIs(orchestrator.quota(Role.CLAUDE).availability, Availability.CONFIRMED_EXHAUSTED)
+
+    def test_same_instant_in_another_zone_cannot_replace_a_block(self):
+        orchestrator = Orchestrator(self.store, [])
+        held = self.observed(Availability.CONFIRMED_EXHAUSTED, LATER)
+        orchestrator.set_quota(Role.CLAUDE, held)
+        for availability in (Availability.AVAILABLE, Availability.UNKNOWN):
+            with self.subTest(availability=availability.value), self.assertRaises(UnorderedQuota):
+                orchestrator.set_quota(Role.CLAUDE, self.observed(availability, LATER.astimezone(timezone.utc)))
+        self.assertIs(orchestrator.quota(Role.CLAUDE), held)
+
+    def test_future_check_uses_the_instant(self):
+        west, now = timezone(timedelta(hours=-5)), datetime.now(timezone.utc)
+        orchestrator = Orchestrator(self.store, [])
+        with self.assertRaisesRegex(UnorderedQuota, "future"):
+            orchestrator.set_quota(
+                Role.CLAUDE, self.observed(Availability.AVAILABLE, (now + timedelta(hours=1)).astimezone(west)))
+        orchestrator.set_quota(
+            Role.CLAUDE, self.observed(Availability.AVAILABLE, (now - timedelta(minutes=1)).astimezone(west)))
+        self.assertIs(orchestrator.quota(Role.CLAUDE).availability, Availability.AVAILABLE)
+
+    def test_countdown_across_the_fold_uses_elapsed_time(self):
+        limit = self.observed(Availability.CONFIRMED_EXHAUSTED, EARLIER, reset_at=LATER, reset_is_reliable=True)
+        for now in (EARLIER, EARLIER.astimezone(timezone.utc)):
+            with self.subTest(now=now.isoformat()):
+                self.assertEqual(limit.time_to_reset(now), timedelta(minutes=20))
+                self.assertEqual(limit.recovery_text(now), "Reset in 0:20:00")
+        with self.assertRaises(ValueError):
+            limit.time_to_reset(EARLIER.replace(tzinfo=None))
+
+    def test_expired_reset_across_the_fold_stays_blocked(self):
+        limit = self.observed(Availability.CONFIRMED_EXHAUSTED, EARLIER, reset_at=EARLIER, reset_is_reliable=True)
+        self.assertEqual(limit.time_to_reset(LATER), timedelta(0))
+        self.assertEqual(limit.recovery_text(LATER), "Reset time reached; availability not confirmed")
+        orchestrator = Orchestrator(self.store, [Counting(EmulatorResult(True, "done"))])
+        orchestrator.set_quota(Role.CLAUDE, limit)
+        self.assertIs(orchestrator.dispatch(self.new_task()).status, Status.PAUSED)

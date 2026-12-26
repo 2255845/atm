@@ -61,16 +61,27 @@ class UnorderedQuota(Exception):
     """The observation cannot be proven newer than the one already held."""
 
 
-def utc_text(moment: datetime) -> str:
-    """UTC ISO 8601 with microseconds. Naive datetimes are rejected, not guessed."""
+def to_utc(moment: datetime) -> datetime:
+    """Naive datetimes are rejected, not guessed.
+
+    Python compares and subtracts datetimes that share a tzinfo by wall clock, which is wrong when clocks go back.
+    """
     if moment.utcoffset() is None:
         raise ValueError("a timezone-aware datetime is required")
-    return moment.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    return moment.astimezone(timezone.utc)
+
+
+def utc_text(moment: datetime) -> str:
+    """UTC ISO 8601 with microseconds."""
+    return to_utc(moment).isoformat(timespec="microseconds")
 
 
 @dataclass(frozen=True)
 class Quota:
-    """One observation about an agent. Every field is supplied by the caller; nothing is estimated."""
+    """One observation about an agent. Every field is supplied by the caller; nothing is estimated.
+
+    Both times are converted to UTC on creation, so they can be compared safely.
+    """
     availability: Availability
     observed_at: datetime
     source: str
@@ -83,11 +94,11 @@ class Quota:
                            ("detail", str), ("reset_at", datetime | None), ("reset_is_reliable", bool)):
             if not isinstance(getattr(self, name), kind):
                 raise TypeError(f"{name} has the wrong type: {type(getattr(self, name)).__name__}")
-        utc_text(self.observed_at)
+        object.__setattr__(self, "observed_at", to_utc(self.observed_at))
         if not self.source.strip():
             raise ValueError("a quota observation needs a source")
         if self.reset_at is not None:
-            utc_text(self.reset_at)
+            object.__setattr__(self, "reset_at", to_utc(self.reset_at))
         elif self.reset_is_reliable:
             raise ValueError("a reliable reset needs a reset time")
 
@@ -95,7 +106,7 @@ class Quota:
         """Remaining time, or None when no reliable reset time was supplied. Zero does not mean available."""
         if self.reset_at is None or not self.reset_is_reliable:
             return None
-        return max(self.reset_at - now, timedelta(0))
+        return max(self.reset_at - to_utc(now), timedelta(0))
 
     def recovery_text(self, now: datetime) -> str:
         left = self.time_to_reset(now)
