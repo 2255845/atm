@@ -79,6 +79,17 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(self.enabled(), set())
         self.assertIn("running -> completed", self.app.details.get("1.0", "end"))
 
+    def test_real_mode_is_shown_as_disabled_and_cannot_be_started(self):
+        self.app.open_database(self.path, create=True)
+        self.assertTrue(self.app.real_button.instate(["disabled"]))
+        self.new_task()
+        with mock.patch("subprocess.Popen", side_effect=AssertionError("a program was started")):
+            self.app.real_button.invoke()
+        for text in ("REAL launch blocked, nothing was started", "disabled", "not authorized", "quota is unknown"):
+            self.assertIn(text, self.feedback())
+        self.assertEqual(self.app.headline.cget("text"), "QUEUED")
+        self.assertIn("REAL MODE: DISABLED", gui.MODE)
+
     def test_cancel_asks_first(self):
         self.app.open_database(self.path, create=True)
         self.new_task()

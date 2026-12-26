@@ -7,6 +7,7 @@ from pathlib import Path
 from .emulators import ClaudeEmulator, CodexEmulator
 from .models import TRANSITIONS, Availability, Event, Quota, Role, Status, Task
 from .orchestrator import Orchestrator
+from .real import RealDispatcher
 from .store import Store
 from .validation import validate
 
@@ -30,8 +31,9 @@ def allowed(task: Task) -> frozenset[Status]:
 
 
 def details_text(task: Task, events: list[Event]) -> str:
-    lines = [f"Title: {task.title}", f"ID: {task.id}", f"Assigned to: {task.role.value} emulator",
-             f"Status: {task.status.value}"]
+    real = any(event.details.get("emulated") is False for event in events if event.to_status is Status.RUNNING)
+    lines = [f"Title: {task.title}", f"ID: {task.id}", f"Assigned to: {task.role.value}{'' if real else ' emulator'}",
+             f"Mode: {'REAL CLI RUN in the history below' if real else 'simulation'}", f"Status: {task.status.value}"]
     if task.pause_reason:
         lines.append(f"Pause reason: {task.pause_reason.value}")
     lines += [f"Created: {short_time(task.created_at)}", f"Last update: {short_time(task.updated_at)}"]
@@ -103,6 +105,10 @@ class Controller:
             return (f"Dispatch blocked: {task.pause_reason.value}. No emulator was called. To try again, record a new "
                     f"simulated quota observation for {task.role.value}, requeue the task and dispatch it.")
         return f"The {task.role.value} emulator finished the task: {task.status.value}."
+
+    def check_real(self, task_id: str) -> str:
+        """Why the task cannot be given to a real CLI. The window has no way to give the permission or to launch."""
+        return "REAL launch blocked, nothing was started: " + "; ".join(RealDispatcher(self.store).blocks(task_id))
 
     def requeue(self, task_id: str) -> str:
         self.store.requeue(task_id)

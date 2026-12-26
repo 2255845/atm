@@ -1,6 +1,6 @@
-# ATM prototype, Steps 1 and 2
+# ATM prototype, Steps 1 to 3
 
-A small educational core: tasks, a SQLite history and **emulated** Claude and Codex agents. It is outside the v0.3.10 implementation stages and does not implement, validate or authorize any of them. Step 2 adds a local window over the same core. Neither step connects to real agents, quotas or projects.
+A small educational core: tasks, a SQLite history and **emulated** Claude and Codex agents. It is outside the v0.3.10 implementation stages and does not implement, validate or authorize any of them. Step 2 adds a local window over the same core. Step 3 adds adapters for the real Claude Code and Codex CLIs, but **real launches are disabled and none has been made**. No step connects to real quotas or projects.
 
 Needs Python 3.11 or later, no packages. The window also needs Tkinter, which the standard Windows installer includes. Tested on 3.14.11 and 3.15.3 on Windows.
 
@@ -33,6 +33,7 @@ If that file does not exist, it is created. Without a path, the window opens no 
 - Simulated quota is lost when the window closes or another database is opened. Both emulators are then unknown, which blocks dispatch.
 - A reset time is optional, needs a UTC offset and counts as reliable only if you tick the box. Reaching it does not allow dispatch.
 - The list and the countdown change only after an action or **Refresh**.
+- **Why is REAL blocked?** lists every reason why the selected task cannot go to a real CLI. The window has no button that starts one.
 - The emulators always succeed here, and there is no manual pause. A task left `running` by a crash can only be cancelled in the window.
 
 ### Check when a database is opened
@@ -76,6 +77,29 @@ The whole event history is checked against the rules below and against each task
 - Work never moves to the other agent.
 - A run cut off by a crash stays `running`. The caller must pause or cancel it; nothing resumes by itself.
 
+## Real CLI adapters (disabled)
+
+`RealDispatcher` in `atm_proto/real.py` can run one task through a real CLI on Windows. It is off by default, and neither the window nor the demo can turn it on. Emulated dispatch is unchanged and never reaches it.
+
+A launch is blocked unless all of this is true:
+
+- Real execution is enabled in code by the caller.
+- The task is queued, and the CLI of its own agent is installed as a program file. The other agent is never used instead.
+- The CLI can be kept inside the sandbox. **Codex is always blocked for now**, because its read-only mode is not documented to limit which files it can read.
+- The owner has authorized this one launch of this task. The permission lasts two minutes, any attempt uses it up, and it is never stored.
+- Quota is `available` and observed within five minutes, or the owner has accepted unknown quota for this launch. Exhausted and suspected states cannot be overridden and survive a restart.
+- No other real run is active on this computer under this Windows account.
+- The working folder is a new empty folder that ATM made in `atm-synthetic-sandbox` in the temporary folder, not a link and not inside a Git repository.
+
+What happens in a run:
+
+- Claude Code is started with no tools, so it can only answer with text. **The working folder alone is not a security boundary**: a program running under your account can open your files.
+- The program gets a short list of environment variables, without API keys. It finds its own sign-in through your profile folders; ATM does not read it.
+- It runs in a Windows job object. A timeout, too much output, cancelling the task or a crash of ATM ends it and everything it started.
+- Only a complete, consistent answer completes or fails the task. Every other ending pauses it as `INTERRUPTED`. After a crash of ATM the task stays `running` until the owner calls `recover` or cancels it. Nothing is repeated by itself.
+- Error output is discarded. Answers are shortened, and text that looks like a secret or an e-mail address is removed. Patterns cannot catch every secret.
+- The history marks the run with `"emulated": false` and records whether unknown quota was accepted. Older versions of the window refuse such a file.
+
 ## Limitations
 
 - Quota observations live in memory. After a restart every agent is unknown and therefore blocked. The observation used for each dispatch is kept in the event history.
@@ -96,4 +120,4 @@ Decided by the owner after Step 1 was written:
 - An approval cannot be reused. It does not authorize fallback or another agent.
 - There is no automatic launch and no automatic fallback.
 
-The prototype has emulators only and no approval mechanism, so unknown quota always blocks here. This policy does not authorize connecting real CLI agents. The owner ordered Step 2 separately, for the window only.
+Emulated dispatch has no approval mechanism, so unknown quota always blocks there. Step 3 implements this policy for real launches, but does not authorize any. The first real launch needs a separate decision of the owner after an independent review.

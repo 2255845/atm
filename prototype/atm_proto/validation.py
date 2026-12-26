@@ -1,6 +1,7 @@
 """Read-only check of a whole database before the window switches to it. It never repairs anything.
 
-It accepts only what Store and Orchestrator can write. It finds contradictions, not a careful consistent forgery.
+It accepts only what Store, Orchestrator and RealDispatcher can write. It finds contradictions, not a careful
+consistent forgery.
 Numbers in event details must be finite. Store.pause can write NaN or Infinity, but such a file is refused here.
 Times are compared as recorded, so it assumes that the computer's clock was not set back between related records.
 """
@@ -130,7 +131,10 @@ def details_match(task: Task, event: Event, previous: Event | None) -> bool:
         case Status.CANCELLED:
             return details == {}
         case Status.RUNNING:
-            check_dispatch(task, event, details, None)
+            if details.get("emulated") is False:
+                check_real_dispatch(task, event, details)
+            else:
+                check_dispatch(task, event, details, None)
             return True
         case Status.PAUSED:
             reason = PauseReason(details["reason"])
@@ -152,12 +156,28 @@ def details_match(task: Task, event: Event, previous: Event | None) -> bool:
     return False
 
 
+def read_quota(seen: dict[str, object]) -> Quota:
+    reset = seen["reset_at"]
+    return Quota(Availability(seen["availability"]), datetime.fromisoformat(seen["observed_at"]), seen["source"],
+                 seen["detail"], None if reset is None else datetime.fromisoformat(reset), seen["reset_is_reliable"])
+
+
+def check_real_dispatch(task: Task, event: Event, details: dict[str, object]) -> None:
+    """A real run needs the owner's permission, and either available quota or an accepted unknown one."""
+    quota, authorized = read_quota(details["quota"]), details["authorized_at"]
+    require(utc_text(datetime.fromisoformat(authorized)) == authorized
+            and max(utc_text(quota.observed_at), authorized) <= event.at,
+            f"wrong times in the real dispatch: event {event.id} of task {task.id}")
+    expected = {"agent": task.role.value, "emulated": False, "quota": quota.as_dict(),
+                "quota_override": quota.availability is Availability.UNKNOWN, "authorized_at": authorized}
+    require(json.dumps(details, sort_keys=True) == json.dumps(expected, sort_keys=True)
+            and quota.availability in (Availability.AVAILABLE, Availability.UNKNOWN),
+            f"the recorded real dispatch of task {task.id} contradicts its outcome")
+
+
 def check_dispatch(task: Task, event: Event, details: dict[str, object], block: PauseReason | None) -> None:
     """The recorded agent and quota observation must be the ones that lead Orchestrator.dispatch to this outcome."""
-    seen = details["quota"]
-    reset = seen["reset_at"]
-    quota = Quota(Availability(seen["availability"]), datetime.fromisoformat(seen["observed_at"]), seen["source"],
-                  seen["detail"], None if reset is None else datetime.fromisoformat(reset), seen["reset_is_reliable"])
+    quota = read_quota(details["quota"])
     require(quota.observed_at <= datetime.fromisoformat(event.at),
             f"the quota observation is later than its dispatch: event {event.id} of task {task.id}")
     require(details == {"agent": task.role.value, "emulated": True, "quota": quota.as_dict()}

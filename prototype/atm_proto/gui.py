@@ -11,6 +11,7 @@ from .models import Availability, Role, Status
 
 BANNER = ("SIMULATION ONLY \N{EM DASH} CLAUDE/CODEX ARE EMULATORS; "
           "NO REAL AGENTS OR PROVIDER ACCOUNTS ARE CONNECTED.")
+MODE = "MODE: SIMULATION. REAL MODE: DISABLED. This window cannot start a real agent, even if its CLI is installed."
 QUOTA_NOTE = ("Simulated observations are kept in memory only. After a restart, or after opening another database, "
               "both emulators are UNKNOWN. Unknown quota blocks dispatch. A passed reset time does not allow dispatch: "
               "record a new observation and requeue the task yourself. Work never moves to the other emulator.")
@@ -35,6 +36,9 @@ class App:
         banner = tk.Label(root, text=BANNER, bg="#8a1c1c", fg="white", font=("Segoe UI", 11, "bold"), pady=8)
         banner.pack(fill="x")
         wrap(banner)
+        mode = tk.Label(root, text=MODE, bg="#fbeccb", fg="#5c4300", font=("Segoe UI", 10, "bold"), pady=4)
+        mode.pack(fill="x")
+        wrap(mode)
         bar = ttk.Frame(root, padding=(8, 6))
         bar.pack(fill="x")
         ttk.Button(bar, text="Open database...", command=self.ask_open).pack(side="left")
@@ -70,6 +74,8 @@ class App:
         }
         for button in self.buttons.values():
             button.pack(side="left", padx=(0, 6))
+        self.real_button = ttk.Button(buttons, text="Why is REAL blocked?", command=self.check_real)
+        self.real_button.pack(side="right")
         self.table = ttk.Treeview(frame, columns=list(COLUMNS), show="headings", selectmode="browse", height=6)
         for name, (text, width) in COLUMNS.items():
             self.table.heading(name, text=text, anchor="w")
@@ -211,6 +217,7 @@ class App:
         finally:  # after a failed read, show nothing rather than the previous task
             for target, button in self.buttons.items():
                 button.state(["!disabled" if task and target in allowed(task) else "disabled"])
+            self.real_button.state(["!disabled" if task else "disabled"])
             self.headline.configure(text=title)
             self.details.configure(state="normal")
             try:
@@ -248,6 +255,11 @@ class App:
         self.act_on(self.selected(), self.controller.dispatch)
         if self.headline.cget("text").startswith("PAUSED"):
             self.feedback.configure(bg="#fbeccb", fg="#5c4300")  # blocked is neither a success nor an error
+
+    def check_real(self) -> None:
+        task_id = self.selected()
+        if self.run(lambda: self.controller.check_real(task_id)):
+            self.feedback.configure(bg="#fbeccb", fg="#5c4300")
 
     def requeue(self) -> None:
         self.act_on(self.selected(), self.controller.requeue)
