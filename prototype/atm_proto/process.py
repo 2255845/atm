@@ -25,9 +25,11 @@ CREATE_SUSPENDED = 0x4
 KILL_ON_JOB_CLOSE = 0x2000
 EXTENDED_LIMIT_INFORMATION = 9
 ERROR_ALREADY_EXISTS = 183
-WAIT_OBJECT_0, WAIT_ABANDONED = 0, 0x80
+WAIT_OBJECT_0, WAIT_ABANDONED, WAIT_TIMEOUT = 0, 0x80, 0x102
 GUARD_SECONDS = 10
 _guard = RLock()
+_latches: dict[str, int] = {}  # name -> handle, never closed: see `latch`
+_latched: set[str] = set()
 
 
 class LaunchBlocked(Exception):
@@ -100,7 +102,7 @@ def account_guard() -> Iterator[None]:
         try:
             # Abandoned means that its owner crashed. The records are read again afterwards, so that is no problem.
             if windows_function("kernel32", "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)(
-                    handle, GUARD_SECONDS * 1000) not in (WAIT_OBJECT_0, WAIT_ABANDONED):
+                    handle, int(GUARD_SECONDS * 1000)) not in (WAIT_OBJECT_0, WAIT_ABANDONED):
                 raise TimeoutError("the account guard is busy")
             try:
                 yield
@@ -110,6 +112,30 @@ def account_guard() -> Iterator[None]:
             close_handle(handle)
     finally:
         _guard.release()
+
+
+def latch(role: str, block: bool = False) -> bool:
+    """Whether a limit of this role could not be recorded in any shared file. `block` reports one. Nothing ends it.
+
+    The last resort. It reaches every ATM process on this computer, but lasts only while one that has used it runs.
+    A launch in progress keeps its own record on disk if it sees this. Raises OSError if Windows refuses.
+    """
+    name = f"{RUN_NAME}-unrecorded-{role}"
+    with _guard:
+        handle = _latches.get(name)
+        if not handle and sys.platform == "win32":
+            handle = windows_function("kernel32", "CreateEventW", wintypes.HANDLE, wintypes.LPVOID, wintypes.BOOL,
+                                      wintypes.BOOL, wintypes.LPCWSTR)(None, True, False, name)
+            if not handle:
+                raise OSError("the shared block could not be opened")
+            _latches[name] = handle
+        if block:
+            _latched.add(name)  # also blocks this process if Windows refuses
+            if handle and not windows_function("kernel32", "SetEvent", wintypes.BOOL, wintypes.HANDLE)(handle):
+                raise OSError("the shared block could not be set")
+        return name in _latched or bool(handle) and windows_function(
+            "kernel32", "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)(
+            handle, 0) != WAIT_TIMEOUT
 
 
 class Job:
@@ -158,6 +184,7 @@ class Finished:
     exit_code: int | None
     output: bytes
     stopped: str = ""  # why the run cannot be trusted as complete, or empty
+    lost: bool = False  # part of the output may be missing
 
 
 class Streams:
@@ -165,6 +192,7 @@ class Streams:
 
     def __init__(self, process: subprocess.Popen) -> None:
         self.process, self.output, self.full, self.problem = process, bytearray(), Event(), ""
+        self.lost = False
         self._size, self._lock = 0, Lock()
         self._threads: dict[BinaryIO, Thread] = {}
 
@@ -180,6 +208,7 @@ class Streams:
         try:
             work()
         except Exception as error:  # the text of the error is not kept, because it may contain program output
+            self.lost = True
             self.problem = self.problem or f"the output could not be read: {type(error).__name__}"
 
     def _feed(self, prompt: bytes) -> None:
@@ -195,11 +224,12 @@ class Streams:
         """Read to the end so that the program never blocks. Error output only counts, as it may hold account data."""
         while chunk := pipe.read1(65536):
             with self._lock:
+                if keep:  # also the part of a chunk that still fits, because it may report a limit
+                    self.output += chunk[:max(MAX_OUTPUT - self._size, 0)]
                 self._size += len(chunk)
                 if self._size > MAX_OUTPUT:
+                    self.lost = True
                     self.full.set()
-                elif keep:
-                    self.output += chunk
 
     def finish(self) -> str:
         """Call after the program has ended. Closes every pipe, also those that never got a thread."""
@@ -208,6 +238,7 @@ class Streams:
             if thread:
                 thread.join(10)
                 if thread.is_alive():
+                    self.lost = True
                     self.problem = self.problem or "the output could not be read to the end"
                     continue  # closing the pipe could block
             try:
@@ -268,4 +299,4 @@ def run_process(command: list[str], folder: Path, environment: dict[str, str], p
                     time.sleep(0.05)
     finally:
         problem = end(job, process, streams)
-    return Finished(process.returncode, bytes(streams.output), stopped or problem)
+    return Finished(process.returncode, bytes(streams.output), stopped or problem, streams.lost)

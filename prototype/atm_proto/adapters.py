@@ -26,6 +26,7 @@ LIMIT_WORDS = re.compile(r"(usage|rate|weekly|session|5-hour|hit your)[ _-]limit
 DAMAGED_REJECTION = re.compile(r'(?=.*"rate_limit_event").*"status"\s*:\s*"rejected"', re.DOTALL)
 DAMAGED_ERROR = re.compile(r'"type"\s*:\s*"(error|turn\.failed)"|"is_error"\s*:\s*true')
 DAMAGED_429 = re.compile(r'"(api_)?error_status"\s*:\s*429\b')
+ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
 def is_text(value: object) -> bool:
@@ -36,11 +37,17 @@ def is_amount(value: object) -> bool:
     return type(value) in (int, float) and value >= 0
 
 
+def is_count(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
 def optional(check: Callable[[object], bool]) -> Callable[[object], bool]:
     return lambda value: value is None or check(value)
 
 
-# Every documented field that may accompany a success, with its type. Anything else pauses the task.
+# Every field that may accompany a success, with its type. Anything else pauses the task. No material in this project
+# establishes other counts in `usage`, or what `modelUsage` or a permission denial contains, so those are refused.
+USAGE_FIELDS = {"input_tokens": is_count}
 LIMIT_EVENT_FIELDS = {"type": is_text, "rate_limit_info": lambda value: type(value) is dict, "uuid": is_text,
                       "session_id": is_text}
 LIMIT_FIELDS = {"status": lambda value: value in ("allowed", "allowed_warning"), "resetsAt": is_amount,
@@ -52,9 +59,11 @@ RESULT_FIELDS = {"type": is_text, "subtype": is_text, "is_error": lambda value: 
                  "errors": lambda value: type(value) is list and all(map(is_text, value)),
                  "api_error_status": optional(lambda value: type(value) is int), "terminal_reason": optional(is_text),
                  "stop_reason": optional(is_text), "uuid": is_text, "session_id": is_text, "duration_ms": is_amount,
-                 "duration_api_ms": is_amount, "num_turns": is_amount, "total_cost_usd": is_amount,
-                 "usage": lambda value: type(value) is dict, "modelUsage": lambda value: type(value) is dict,
-                 "permission_denials": lambda value: type(value) is list, "fast_mode_state": is_text}
+                 "duration_api_ms": is_amount, "num_turns": is_count, "total_cost_usd": is_amount,
+                 "usage": lambda value: type(value) is dict and all(
+                     name in USAGE_FIELDS and USAGE_FIELDS[name](count) for name, count in value.items()),
+                 "modelUsage": lambda value: type(value) is dict and not value,
+                 "permission_denials": lambda value: type(value) is list and not value, "fast_mode_state": is_text}
 
 
 def check_fields(record: dict, fields: dict[str, Callable[[object], bool]]) -> None:
@@ -82,6 +91,11 @@ class Outcome:
     kind: Kind
     text: str
     limit_type: str = "not reported"
+    unresolved: bool = False  # the output is damaged, incomplete or contradictory, so it may have hidden a limit
+
+
+def unclear(text: str) -> Outcome:
+    return Outcome(Kind.AMBIGUOUS, text, unresolved=True)
 
 
 def parse(output: bytes) -> tuple[list[dict], list[str]]:
@@ -126,9 +140,24 @@ class Adapter:
         if limit:
             return limit
         try:
-            return Outcome(Kind.AMBIGUOUS, "malformed output") if damaged else self.read(exit_code, events)
+            return unclear("malformed output") if damaged else self.read(exit_code, events)
         except (ValueError, TypeError, AttributeError, LookupError):
-            return Outcome(Kind.AMBIGUOUS, "malformed output")
+            return unclear("malformed output")
+
+    def interpret_stopped(self, cause: str, output: bytes, lost: bool) -> Outcome:
+        """For a run that did not end by itself, or whose output may be incomplete. Never a success or a failure."""
+        events, damaged = parse(output)
+        limit = self.limit(events, damaged)
+        if limit:
+            return limit
+        try:
+            self.check(events)
+        except (ValueError, TypeError, AttributeError, LookupError):
+            lost = True
+        return Outcome(Kind.AMBIGUOUS, cause, unresolved=lost or bool(damaged))
+
+    def check(self, events: list[dict]) -> None:
+        """Raises an error if a readable event does not have the expected fields."""
 
     def limit(self, events: list[dict], damaged: list[str]) -> Outcome | None:
         """Evidence of an exhausted limit anywhere in the output, even if the rest is damaged or incomplete."""
@@ -152,11 +181,37 @@ def suspected(events: list[dict]) -> Outcome | None:
 
 def damaged_limit(damaged: list[str]) -> Outcome | None:
     """A cut-off or self-contradicting line cannot confirm a limit, but a limit it mentions must block."""
-    for line in damaged:
-        if DAMAGED_REJECTION.search(line) or DAMAGED_429.search(line) or (
-                DAMAGED_ERROR.search(line) and LIMIT_WORDS.search(line)):
-            return Outcome(Kind.SUSPECTED_EXHAUSTED, "a damaged output line reported a limit")
+    if any(map(mentions_limit, damaged)):
+        return Outcome(Kind.SUSPECTED_EXHAUSTED, "a damaged output line reported a limit")
     return None
+
+
+def mentions_limit(line: str) -> bool:
+    pairs: list[tuple[str, object]] = []  # of all objects in the line, decoded, with every repeated key
+
+    def collect(found: list[tuple[str, object]]) -> dict[str, object]:
+        pairs.extend(found)
+        return dict(found)
+
+    try:
+        json.loads(line, object_pairs_hook=collect)
+    except (ValueError, RecursionError):  # cut off or not JSON, so only its text is left
+        text = ESCAPE.sub(unescape, line)
+        return bool(DAMAGED_REJECTION.search(text) or DAMAGED_429.search(text)
+                    or DAMAGED_ERROR.search(text) and LIMIT_WORDS.search(text))
+    if ("status", "rejected") in pairs and (("type", "rate_limit_event") in pairs
+                                            or any(name == "rate_limit_info" for name, _ in pairs)):
+        return True
+    if any(name in ("error_status", "api_error_status") and value == 429 for name, value in pairs):
+        return True
+    failed = ("is_error", True) in pairs or ("type", "error") in pairs or ("type", "turn.failed") in pairs
+    return failed and LIMIT_WORDS.search(json.dumps(pairs, ensure_ascii=False)) is not None
+
+
+def unescape(match: re.Match) -> str:
+    """A quote or a backslash stays escaped, so that text inside a string cannot look like a field."""
+    character = chr(int(match[1], 16))
+    return match[0] if character in '"\\' else character
 
 
 class ClaudeCode(Adapter):
@@ -186,24 +241,28 @@ class ClaudeCode(Adapter):
         return {name: event[name] for name in ("error", "errors", "error_status", "api_error_status")
                 if event.get(name)} or None
 
-    def read(self, exit_code: int | None, events: list[dict]) -> Outcome:
-        kinds = [event["type"] for event in events]
+    def check(self, events: list[dict]) -> None:
         for event in events:
-            if event["type"] == "rate_limit_event":
+            if event["type"] == "result":
+                check_fields(event, RESULT_FIELDS)
+            elif event["type"] == "rate_limit_event":
                 info = event["rate_limit_info"]
                 check_fields(event, LIMIT_EVENT_FIELDS)
                 check_fields(info, LIMIT_FIELDS)
                 if "status" not in info or info.get("isUsingOverage") and info.get("overageStatus") == "rejected":
                     raise ValueError("a limit without a status, or one that contradicts itself")
+
+    def read(self, exit_code: int | None, events: list[dict]) -> Outcome:
+        self.check(events)
+        kinds = [event["type"] for event in events]
         if kinds.count("result") != 1 or "error" in kinds:
-            return Outcome(Kind.AMBIGUOUS, "no single final result")
+            return Outcome(Kind.AMBIGUOUS, "no single final result", unresolved="result" in kinds)
         position = kinds.index("result")
         if not set(kinds[position + 1:]) <= {"system", "rate_limit_event"}:
-            return Outcome(Kind.AMBIGUOUS, "more output after the final result")
+            return unclear("more output after the final result")
         if len({event["session_id"] for event in events if "session_id" in event}) > 1:
-            return Outcome(Kind.AMBIGUOUS, "the output belongs to more than one session")
+            return unclear("the output belongs to more than one session")
         result = events[position]
-        check_fields(result, RESULT_FIELDS)
         failed, subtype = result["is_error"], result["subtype"]
         if type(exit_code) is not int:
             raise TypeError("no exit code")
@@ -212,10 +271,10 @@ class ClaudeCode(Adapter):
                 or result.get("terminal_reason") not in (None, "completed")
                 or result.get("stop_reason") not in (None, "end_turn", "stop_sequence")
                 or any(map(self.reported_error, events))):
-            return Outcome(Kind.AMBIGUOUS, "the final result contradicts itself or the exit code")
+            return unclear("the final result contradicts itself or the exit code")
         text = result["result"] if subtype == "success" else "; ".join(result["errors"]) or subtype
         if not text.strip():
-            return Outcome(Kind.AMBIGUOUS, "the final result is empty")
+            return unclear("the final result is empty")
         return Outcome(Kind.FAILURE if failed else Kind.SUCCESS, text)
 
 
@@ -235,12 +294,12 @@ class CodexCli(Adapter):
         kinds = [event["type"] for event in events]
         endings = [kind for kind in kinds if kind in ("turn.completed", "turn.failed")]
         if len(endings) != 1 or kinds[-1] != endings[0] or type(exit_code) is not int:
-            return Outcome(Kind.AMBIGUOUS, "no single final turn")
+            return Outcome(Kind.AMBIGUOUS, "no single final turn", unresolved=bool(endings))
         if endings[0] == "turn.failed":  # its fields are not documented, so it is kept as it is
             return (Outcome(Kind.FAILURE, json.dumps(events[-1], ensure_ascii=False)) if exit_code
-                    else Outcome(Kind.AMBIGUOUS, "a failed turn contradicts the exit code"))
+                    else unclear("a failed turn contradicts the exit code"))
         answers = [event["item"]["text"] for event in events
                    if event["type"] == "item.completed" and event["item"]["type"] == "agent_message"]
         if exit_code or "error" in kinds or len(answers) != 1 or type(answers[0]) is not str or not answers[0].strip():
-            return Outcome(Kind.AMBIGUOUS, "no single answer, or it contradicts the exit code")
+            return unclear("no single answer, or it contradicts the exit code")
         return Outcome(Kind.SUCCESS, answers[0])

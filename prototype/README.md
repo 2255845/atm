@@ -90,13 +90,15 @@ If launches ever became available, all of this would still be required:
 - No other real run is active on this computer, whatever database or folder it uses.
 - The working folder is a new empty folder that ATM made in `atm-synthetic-sandbox` in the temporary folder, not a link and not inside a Git repository.
 - ATM can write a record that blocks the whole account until the end of the run is recorded. Without it there is no launch.
-- The task, the ticket, the quota, that record, the program file and the folder are checked again immediately before the program may run. A new block recorded by any ATM process either stops the start or waits until it is over.
+- The task, the quota, that record, the program file and the folder are checked again immediately before the program may run, and after them, last of all, the age of the ticket and of the quota observation. A new block recorded by any ATM process either stops the start or waits until it is over.
 
 **An exhausted limit stays blocked.** It is kept in the task history and, for all databases of the account, in `exhausted-<agent>.json` in the sandbox folder. No later run, observation or passed reset time ends it, because nothing here can reliably show that it is over.
 
 - If the task was cancelled or changed meanwhile, it stays that way, and ATM keeps the limit in a separate paused task named "Exhausted limit of ...". Requeuing or cancelling that task does not end the block.
 - If ATM crashes, or the end of a run or its limit cannot be written, the record made before the start stays. All databases of the account are then blocked as suspected, even after `recover`.
-- An unreadable record blocks as well. **A missing one cannot be noticed**: if the temporary folder is emptied, only a database that recorded the limit in its own history still blocks.
+- If that file cannot be written, the limit goes into another file, `exhausted-<agent>-<id>.json`, which also blocks as suspected and which no run removes. If no file can be written, a named Windows object blocks every ATM process on this computer, but only while one of them runs. The end of a run removes the record made before its start only if nothing reports a limit at that moment.
+- An unreadable record or folder blocks as well. **A missing record cannot be noticed**: if the temporary folder is emptied, only a database that recorded the limit in its own history still blocks. Its next refused launch, or `recover`, writes the record again.
+- Nothing here is guaranteed to survive a power failure.
 
 What would happen in a run:
 
@@ -105,6 +107,8 @@ What would happen in a run:
 - The program gets a short list of environment variables, without API keys. It finds its own sign-in through your profile folders; ATM does not read it.
 - A timeout, more than 1,000,000 bytes of output and error output together, cancelling the task or a crash of ATM ends the program and everything it started.
 - A reported limit always wins, even next to a successful answer. A limit that appears only in a damaged line counts as suspected. Otherwise only a complete, consistent answer completes or fails the task: a repeated key at any depth, an unknown field in the answer or in a limit, or a wrong type pauses it. Every other ending pauses it as `INTERRUPTED`.
+- Output that is damaged, contradictory or not read completely may have hidden a limit. The task is then `INTERRUPTED` and the account is blocked as suspected. A timeout, a cancellation or a crash of the program whose output was read completely and is well-formed does not block.
+- This project has no material that describes the token counts other than `input_tokens`, or the contents of `modelUsage` and `permission_denials`. An answer that contains them is refused, **so a genuine answer may be refused and block the account**. This must be settled before any real use.
 - A cancelled task stays cancelled. After a crash of ATM the task stays `running` until someone calls `recover` or cancels it. Nothing is repeated by itself.
 - Error output is counted and discarded. Answers are shortened, and text that looks like a secret or an e-mail address is removed. Patterns cannot catch every secret.
 - The history marks the run with `"emulated": false`. When a database is opened, the start and the pause of a real run are checked against each other. A real Codex run, a real run after an exhausted limit of the same agent in any task, and an answer after a permission that had expired are refused. After a real run, a manual pause note cannot use the names that ATM uses there, such as `real_run`, `cause` or `observation`.
