@@ -202,14 +202,22 @@ class App:
 
     def show_selected(self) -> None:
         task_id = self.selected()
-        task = self.controller.store.get_task(task_id) if task_id else None
-        for target, button in self.buttons.items():
-            button.state(["!disabled" if task and target in allowed(task) else "disabled"])
-        self.headline.configure(text=headline(task) if task else "No task selected")
-        self.details.configure(state="normal")
-        self.details.delete("1.0", "end")
-        self.details.insert("1.0", self.controller.details(task_id) if task_id else "")
-        self.details.configure(state="disabled")
+        task, text, title = None, "", "The task could not be read" if task_id else "No task selected"
+        try:
+            if task_id:
+                text = self.controller.details(task_id)
+                task = self.controller.store.get_task(task_id)
+                title = headline(task)
+        finally:  # after a failed read, show nothing rather than the previous task
+            for target, button in self.buttons.items():
+                button.state(["!disabled" if task and target in allowed(task) else "disabled"])
+            self.headline.configure(text=title)
+            self.details.configure(state="normal")
+            try:
+                self.details.delete("1.0", "end")
+                self.details.insert("1.0", text)
+            finally:
+                self.details.configure(state="disabled")
 
     def ask_open(self) -> None:
         name = filedialog.askopenfilename(parent=self.root, title="Open an ATM prototype database", filetypes=FILES)
@@ -237,21 +245,21 @@ class App:
             self.say(f"Task created for the {created[0].role.value} emulator. It was not dispatched.", True)
 
     def dispatch(self) -> None:
-        self.act_on_selected(self.controller.dispatch)
+        self.act_on(self.selected(), self.controller.dispatch)
         if self.headline.cget("text").startswith("PAUSED"):
             self.feedback.configure(bg="#fbeccb", fg="#5c4300")  # blocked is neither a success nor an error
 
     def requeue(self) -> None:
-        self.act_on_selected(self.controller.requeue)
+        self.act_on(self.selected(), self.controller.requeue)
 
     def cancel(self) -> None:
-        if messagebox.askyesno("Cancel task", f"Cancel the selected task?\n\n{self.table.set(self.selected(), 'title')}"
+        task_id = self.selected()  # read once: the confirmed task is cancelled even if the selection changes meanwhile
+        if messagebox.askyesno("Cancel task", f"Cancel this task?\n\n{self.table.set(task_id, 'title')}\nID: {task_id}"
                                "\n\nA cancelled task cannot be requeued or dispatched.", parent=self.root,
                                icon="warning", default="no"):
-            self.act_on_selected(self.controller.cancel)
+            self.act_on(task_id, self.controller.cancel)
 
-    def act_on_selected(self, action: Callable[[str], str]) -> None:
-        task_id = self.selected()
+    def act_on(self, task_id: str, action: Callable[[str], str]) -> None:
         self.run(lambda: action(task_id))
 
     def record_quota(self) -> None:

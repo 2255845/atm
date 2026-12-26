@@ -1,12 +1,14 @@
 """What the window does, without any window code. All rules stay in Store and Orchestrator."""
 import json
-from datetime import datetime, timezone
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from math import ceil
 from pathlib import Path
 
 from .emulators import ClaudeEmulator, CodexEmulator
-from .models import TRANSITIONS, Availability, Quota, Role, Status, Task
+from .models import TRANSITIONS, Availability, Event, Quota, Role, Status, Task
 from .orchestrator import Orchestrator
-from .store import Store
+from .store import SCHEMA, Store
 
 
 def short_time(text: str) -> str:
@@ -27,6 +29,55 @@ def allowed(task: Task) -> frozenset[Status]:
     return TRANSITIONS[task.status]
 
 
+def details_text(task: Task, events: list[Event]) -> str:
+    lines = [f"Title: {task.title}", f"ID: {task.id}", f"Assigned to: {task.role.value} emulator",
+             f"Status: {task.status.value}"]
+    if task.pause_reason:
+        lines.append(f"Pause reason: {task.pause_reason.value}")
+    lines += [f"Created: {short_time(task.created_at)}", f"Last update: {short_time(task.updated_at)}"]
+    if task.result is not None:
+        lines.append(f"Result: {task.result}")
+    if task.error is not None:
+        lines.append(f"Error: {task.error}")
+    lines += ["", "Description:", task.description or "(none)", "", "Event history (append-only):"]
+    for event in events:
+        before = event.from_status.value if event.from_status else "new"
+        lines.append(f"#{event.id}  {short_time(event.at)}  {before} -> {event.to_status.value}")
+        if event.details:
+            lines.append(f"    {json.dumps(event.details, ensure_ascii=False)}")
+    return "\n".join(lines)
+
+
+def schema(db: sqlite3.Connection) -> set[tuple[str, ...]]:
+    return {tuple(row) for row in db.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'")}
+
+
+def validate(store: Store) -> None:
+    """Read everything the window needs, without changing the file: exact schema, every task and its history."""
+    reference = sqlite3.connect(":memory:")
+    try:
+        for statement in SCHEMA:
+            reference.execute(statement)
+        expected = schema(reference)
+    finally:
+        reference.close()
+    store._db.execute("BEGIN")  # one consistent snapshot; nothing is written
+    try:
+        if schema(store._db) != expected:
+            raise ValueError("the schema or the event protection is not the expected one")
+        for task in store.tasks():
+            events = store.events(task.id)
+            if not events or events[-1].to_status is not task.status:
+                raise ValueError(f"the event history does not match task {task.id}")
+            details_text(task, events)
+    except (ValueError, TypeError, AttributeError) as error:
+        raise ValueError(f"damaged or incomplete ATM prototype database: {describe(error)}") from error
+    finally:
+        if store._db.in_transaction:
+            store._db.execute("ROLLBACK")
+
+
 class Controller:
     def __init__(self) -> None:
         self.path: Path | None = None
@@ -42,7 +93,7 @@ class Controller:
             raise FileNotFoundError(f"no such database file: {path}")
         store = Store(path)
         try:
-            store.tasks()
+            validate(store)
         except BaseException:
             store.close()
             raise
@@ -116,26 +167,14 @@ class Controller:
         parts = [quota.availability.value, f"recorded {short_time(quota.observed_at.isoformat())}"]
         if quota.reset_at:
             trust = "marked reliable" if quota.reset_is_reliable else "NOT marked reliable"
-            parts.append(f"reset time {short_time(quota.reset_at.isoformat())}, {trust}")
+            parts.append(f"reset time {quota.reset_at.replace(tzinfo=None).isoformat(' ')} UTC, {trust}")
         if quota.availability is not Availability.AVAILABLE:
-            parts.append(f"at last refresh: {quota.recovery_text(datetime.now(timezone.utc).replace(microsecond=0))}")
+            now = datetime.now(timezone.utc)
+            left = quota.time_to_reset(now)
+            # Rounded up and only here, after the exact check, so a reset that is still ahead never shows as zero
+            recovery = f"Reset in {timedelta(seconds=ceil(left.total_seconds()))}" if left else quota.recovery_text(now)
+            parts.append(f"at last refresh: {recovery}")
         return "; ".join(parts)
 
     def details(self, task_id: str) -> str:
-        task = self.store.get_task(task_id)
-        lines = [f"Title: {task.title}", f"ID: {task.id}", f"Assigned to: {task.role.value} emulator",
-                 f"Status: {task.status.value}"]
-        if task.pause_reason:
-            lines.append(f"Pause reason: {task.pause_reason.value}")
-        lines += [f"Created: {short_time(task.created_at)}", f"Last update: {short_time(task.updated_at)}"]
-        if task.result is not None:
-            lines.append(f"Result: {task.result}")
-        if task.error is not None:
-            lines.append(f"Error: {task.error}")
-        lines += ["", "Description:", task.description or "(none)", "", "Event history (append-only):"]
-        for event in self.store.events(task_id):
-            before = event.from_status.value if event.from_status else "new"
-            lines.append(f"#{event.id}  {short_time(event.at)}  {before} -> {event.to_status.value}")
-            if event.details:
-                lines.append(f"    {json.dumps(event.details, ensure_ascii=False)}")
-        return "\n".join(lines)
+        return details_text(self.store.get_task(task_id), self.store.events(task_id))

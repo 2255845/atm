@@ -2,6 +2,7 @@
 import contextlib
 import importlib
 import io
+import sqlite3
 import tempfile
 import tkinter as tk
 import unittest
@@ -11,6 +12,7 @@ from unittest import mock
 from atm_proto import gui
 from atm_proto.controller import Controller
 from atm_proto.models import Status
+from atm_proto.store import Store
 
 
 class GuiTest(unittest.TestCase):
@@ -86,6 +88,56 @@ class GuiTest(unittest.TestCase):
             ask.assert_called_once()
             self.assertEqual(self.app.headline.cget("text"), expected)
         self.assertEqual(self.enabled(), set())
+
+    def test_cancel_uses_the_confirmed_task_even_if_the_selection_changes(self):
+        self.app.open_database(self.path, create=True)
+        self.new_task("Confirmed")
+        confirmed = self.app.selected()
+        self.new_task("Other")
+        other = self.app.selected()
+        for answer, expected in ((False, Status.QUEUED), (True, Status.CANCELLED)):
+            with self.subTest(answer=answer):
+                self.app.select(confirmed)
+
+                def change_selection(*args, **options):
+                    self.app.select(other)
+                    return answer
+
+                with mock.patch.object(gui.messagebox, "askyesno", side_effect=change_selection) as ask:
+                    self.app.buttons[Status.CANCELLED].invoke()
+                self.assertIn("Confirmed", ask.call_args.args[1])
+                self.assertIn(confirmed, ask.call_args.args[1])
+                self.assertEqual(ask.call_args.kwargs["default"], "no")
+                self.assertIs(self.app.controller.store.get_task(confirmed).status, expected)
+                self.assertIs(self.app.controller.store.get_task(other).status, Status.QUEUED)
+
+    def test_failed_history_load_leaves_the_details_read_only_and_empty(self):
+        self.app.open_database(self.path, create=True)
+        self.new_task()
+        error = sqlite3.OperationalError("no such table: events")
+        with mock.patch.object(self.app.controller, "details", side_effect=error):
+            self.app.table.event_generate("<<TreeviewSelect>>")
+            self.app.root.update()
+        self.assertIn("ERROR - OperationalError: no such table: events", self.feedback())
+        self.assertEqual(self.app.details.cget("state"), "disabled")
+        self.assertEqual(self.app.details.get("1.0", "end-1c"), "")
+        self.assertEqual(self.app.headline.cget("text"), "The task could not be read")
+        self.assertEqual(self.enabled(), set())
+
+    def test_refused_database_keeps_the_window_on_the_current_one(self):
+        self.app.open_database(self.path, create=True)
+        self.new_task()
+        self.quota("available")
+        other = self.path.with_name("damaged.db")
+        Store(other).close()
+        db = sqlite3.connect(other)
+        db.execute("DROP TABLE events")
+        db.close()
+        self.app.open_database(other, create=False)
+        self.assertIn("ERROR - ValueError: damaged or incomplete", self.feedback())
+        self.assertEqual(self.app.database.cget("text"), str(self.path))
+        self.app.buttons[Status.RUNNING].invoke()
+        self.assertEqual(self.app.headline.cget("text"), "COMPLETED")
 
     def test_errors_are_shown_and_input_is_kept(self):
         self.new_task("Before opening")

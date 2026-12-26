@@ -1,8 +1,11 @@
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
+from atm_proto import controller as controller_module
 from atm_proto.controller import Controller, allowed, headline
 from atm_proto.models import InvalidTransition, Role, Status
 
@@ -54,6 +57,66 @@ class ControllerTest(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             self.controller.open(self.folder / "missing" / "new.db", create=True)
         self.assertFalse((self.folder / "missing").exists())
+
+    def damaged(self, name: str, *statements: str) -> Path:
+        """An ATM database with one finished task, changed afterwards by raw SQL."""
+        path, other = self.folder / f"{name}.db", Controller()
+        other.open(path, create=True)
+        other.record_quota("claude", "available", "", False)
+        other.dispatch(other.create_task("Damaged", "", "claude").id)
+        other.close()
+        db = sqlite3.connect(path)
+        for statement in statements:
+            db.execute(statement)
+        db.commit()
+        db.close()
+        return path
+
+    def test_incomplete_database_is_refused_before_switching(self):
+        task = self.ready()
+        quota = self.controller.orchestrator.quota(Role.CLAUDE)
+        guards = [f"DROP TRIGGER events_no_{name}" for name in ("update", "delete", "replace")]
+        restore = "CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'events are " \
+                  "append-only'); END"
+        cases = {
+            "no events": ["DROP TABLE events"],
+            "events without details": [*guards, "ALTER TABLE events DROP COLUMN details"],
+            "events in another shape": ["DROP TABLE events", "CREATE TABLE events(id, task_id, at, from_status, "
+                                                             "to_status, details)"],
+            "no tasks": ["PRAGMA foreign_keys = OFF", "DROP TABLE tasks"],
+            "no update guard": [guards[0]], "no delete guard": [guards[1]], "no replace guard": [guards[2]],
+            "guard that does nothing": [guards[0], "CREATE TRIGGER events_no_update BEFORE UPDATE ON events "
+                                                   "BEGIN SELECT 1; END"],
+            "extra trigger": ["CREATE TRIGGER extra AFTER INSERT ON tasks BEGIN SELECT 1; END"],
+            "unreadable details": [guards[0], "UPDATE events SET details = 'not json'", restore],
+            "unknown event status": [guards[0], "UPDATE events SET to_status = 'other'", restore],
+            "unknown task role": ["UPDATE tasks SET role = 'other'"],
+            "history without its last event": [
+                guards[1], "DELETE FROM events WHERE to_status = 'completed'", "CREATE TRIGGER events_no_delete BEFORE "
+                "DELETE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END"],
+        }
+        rows = {"unreadable details": "JSONDecodeError", "unknown event status": "'other' is not a valid Status",
+                "unknown task role": "'other' is not a valid Role", "history without its last event": "event history"}
+        for name, statements in cases.items():
+            with self.subTest(case=name):
+                path = self.damaged(name, *statements)
+                before = path.read_bytes()
+                with self.assertRaisesRegex(ValueError, f"damaged or incomplete.*{rows.get(name, 'schema')}"):
+                    self.controller.open(path, create=False)
+                self.assertEqual(path.read_bytes(), before)
+                path.rename(path.with_suffix(".closed"))  # Windows refuses this while the file is still open
+                self.assertEqual(self.controller.path, self.path)
+                self.assertIs(self.controller.orchestrator.quota(Role.CLAUDE), quota)
+                self.assertIn("new -> queued", self.controller.details(task.id))
+        self.assertIn("completed", self.controller.dispatch(task.id))
+
+    def test_healthy_database_is_opened_without_changing_it(self):
+        path = self.damaged("healthy")
+        before = path.read_bytes()
+        self.controller.open(path, create=False)
+        self.assertEqual([task.status for task in self.controller.tasks()], [Status.COMPLETED])
+        self.controller.close()
+        self.assertEqual(path.read_bytes(), before)
 
     def test_nothing_works_without_a_database(self):
         self.assertEqual(self.controller.tasks(), [])
@@ -123,6 +186,26 @@ class ControllerTest(unittest.TestCase):
                 self.assertIn(expected, self.controller.quota_text(Role.CLAUDE))
         task = self.controller.create_task("Task", "", "claude")
         self.assertIn("Dispatch blocked", self.controller.dispatch(task.id))  # the reset time has passed
+
+    def test_countdown_is_rounded_only_after_the_expiry_check(self):
+        task, start = self.ready(), datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+        self.controller.open(self.path, create=False)  # forget the observation made at the real current time
+        reached = "Reset time reached; availability not confirmed"
+        with mock.patch.object(controller_module, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = start
+            self.controller.record_quota("claude", "confirmed_exhausted", "2026-01-01T12:00:00.500000+00:00", True)
+            for microseconds, expected in ((0, "Reset in 0:00:01"), (250_000, "Reset in 0:00:01"),
+                                           (499_999, "Reset in 0:00:01"), (500_000, reached), (750_000, reached)):
+                with self.subTest(microseconds=microseconds):
+                    clock.now.return_value = start + timedelta(microseconds=microseconds)
+                    text = self.controller.quota_text(Role.CLAUDE)
+                    self.assertTrue(text.endswith(f"at last refresh: {expected}"), text)
+                    self.assertIn("reset time 2026-01-01 12:00:00.500000 UTC, marked reliable", text)
+        self.assertIn("Dispatch blocked: CONFIRMED_EXHAUSTED", self.controller.dispatch(task.id))
+        self.controller.record_quota("claude", "available", "", False)
+        self.assertIs(self.status(task), Status.PAUSED)
+        self.controller.requeue(task.id)
+        self.assertIn("completed", self.controller.dispatch(task.id))
 
     def test_quota_needs_explicit_choices(self):
         self.ready(availability="")
