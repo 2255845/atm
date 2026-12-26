@@ -66,6 +66,16 @@ RESULT_FIELDS = {"type": is_text, "subtype": is_text, "is_error": lambda value: 
                  "permission_denials": lambda value: type(value) is list and not value, "fast_mode_state": is_text}
 
 
+# The only other records that this project has seen described, with the only fields. A genuine CLI may print more, and
+# then its answer is refused: its format must be established for one exact version before any real use.
+SYSTEM_FIELDS = {"type": is_text, "subtype": lambda value: value == "init", "uuid": is_text, "session_id": is_text}
+ASSISTANT_FIELDS = {"type": is_text, "uuid": is_text, "session_id": is_text}
+ITEM_FIELDS = {"type": lambda value: value in ("agent_message", "reasoning"), "id": is_text, "text": is_text}
+CODEX_FIELDS = {"item.completed": {"type": is_text, "item": lambda value: type(value) is dict},
+                "turn.completed": {"type": is_text}, "turn.failed": {"type": is_text, "error": lambda value: True},
+                "error": {"type": is_text, "message": is_text}}
+
+
 def check_fields(record: dict, fields: dict[str, Callable[[object], bool]]) -> None:
     for name, value in record.items():
         if name not in fields or not fields[name](value):
@@ -91,7 +101,7 @@ class Outcome:
     kind: Kind
     text: str
     limit_type: str = "not reported"
-    unresolved: bool = False  # the output is damaged, incomplete or contradictory, so it may have hidden a limit
+    unresolved: bool = False  # there is no complete and consistent answer, so a limit may have been missed
 
 
 def unclear(text: str) -> Outcome:
@@ -99,10 +109,13 @@ def unclear(text: str) -> Outcome:
 
 
 def parse(output: bytes) -> tuple[list[dict], list[str]]:
-    """The readable events, and the text of every other line. A repeated key at any depth makes a line unreadable."""
+    """The readable events, and the text of every other line. A repeated key at any depth makes a line unreadable.
+
+    Only a line feed ends a line, and only the white space of JSON may surround an event or fill a line.
+    """
     events, damaged = [], []
-    for line in output.splitlines():
-        if line.strip():
+    for line in output.split(b"\n"):
+        if line.strip(b" \t\r"):
             try:
                 event = json.loads(line.decode("utf-8"), object_pairs_hook=unique_keys, parse_float=finite,
                                    parse_constant=finite)
@@ -144,20 +157,19 @@ class Adapter:
         except (ValueError, TypeError, AttributeError, LookupError):
             return unclear("malformed output")
 
-    def interpret_stopped(self, cause: str, output: bytes, lost: bool) -> Outcome:
-        """For a run that did not end by itself, or whose output may be incomplete. Never a success or a failure."""
-        events, damaged = parse(output)
-        limit = self.limit(events, damaged)
-        if limit:
-            return limit
-        try:
-            self.check(events)
-        except (ValueError, TypeError, AttributeError, LookupError):
-            lost = True
-        return Outcome(Kind.AMBIGUOUS, cause, unresolved=lost or bool(damaged))
+    def interpret_stopped(self, cause: str, exit_code: int | None, output: bytes, lost: bool) -> Outcome:
+        """For a run that did not end by itself, or whose output may be incomplete. Never a success or a failure.
+
+        The output is read exactly as after a normal end, so a stop cannot hide what would block there.
+        """
+        outcome = self.interpret(exit_code, output)
+        if outcome.kind in (Kind.CONFIRMED_EXHAUSTED, Kind.SUSPECTED_EXHAUSTED):
+            return outcome
+        return Outcome(Kind.AMBIGUOUS, cause, unresolved=lost or outcome.unresolved)
 
     def check(self, events: list[dict]) -> None:
-        """Raises an error if a readable event does not have the expected fields."""
+        """Raises an error if a readable event is of an unknown type or does not have the expected fields."""
+        raise NotImplementedError
 
     def limit(self, events: list[dict], damaged: list[str]) -> Outcome | None:
         """Evidence of an exhausted limit anywhere in the output, even if the rest is damaged or incomplete."""
@@ -236,7 +248,7 @@ class ClaudeCode(Adapter):
     @staticmethod
     def reported_error(event: dict) -> dict | None:
         """What an event says about an error, without an answer that may merely talk about limits."""
-        if event["type"] == "error" or event["type"] == "result" and event.get("is_error") is not False:
+        if event["type"] == "error" or event.get("is_error", None if event["type"] == "result" else False) is not False:
             return event
         return {name: event[name] for name in ("error", "errors", "error_status", "api_error_status")
                 if event.get(name)} or None
@@ -251,14 +263,20 @@ class ClaudeCode(Adapter):
                 check_fields(info, LIMIT_FIELDS)
                 if "status" not in info or info.get("isUsingOverage") and info.get("overageStatus") == "rejected":
                     raise ValueError("a limit without a status, or one that contradicts itself")
+            elif event["type"] == "system":
+                check_fields(event, SYSTEM_FIELDS)
+            elif event["type"] == "assistant":
+                check_fields(event, ASSISTANT_FIELDS)
+            elif event["type"] != "error":  # which is never part of a success or a failure
+                raise ValueError("an unknown type of record")
 
     def read(self, exit_code: int | None, events: list[dict]) -> Outcome:
         self.check(events)
         kinds = [event["type"] for event in events]
         if kinds.count("result") != 1 or "error" in kinds:
-            return Outcome(Kind.AMBIGUOUS, "no single final result", unresolved="result" in kinds)
+            return unclear("no single final result")
         position = kinds.index("result")
-        if not set(kinds[position + 1:]) <= {"system", "rate_limit_event"}:
+        if not set(kinds[position + 1:]) <= {"rate_limit_event"}:
             return unclear("more output after the final result")
         if len({event["session_id"] for event in events if "session_id" in event}) > 1:
             return unclear("the output belongs to more than one session")
@@ -287,14 +305,22 @@ class CodexCli(Adapter):
                 "--no-subagents", "--color", "never", "-"]
 
     def reported_limit(self, events: list[dict]) -> Outcome | None:
-        return suspected([event for event in events if event["type"] in ("turn.failed", "error")])
+        return suspected([event for event in events
+                          if event["type"] in ("turn.failed", "error") or event.get("is_error")])
+
+    def check(self, events: list[dict]) -> None:
+        for event in events:
+            check_fields(event, CODEX_FIELDS[event["type"]])
+            if event["type"] == "item.completed":
+                check_fields(event["item"], ITEM_FIELDS)
 
     def read(self, exit_code: int | None, events: list[dict]) -> Outcome:
         """One turn that ends the output, with exactly one answer before it."""
+        self.check(events)
         kinds = [event["type"] for event in events]
         endings = [kind for kind in kinds if kind in ("turn.completed", "turn.failed")]
         if len(endings) != 1 or kinds[-1] != endings[0] or type(exit_code) is not int:
-            return Outcome(Kind.AMBIGUOUS, "no single final turn", unresolved=bool(endings))
+            return unclear("no single final turn")
         if endings[0] == "turn.failed":  # its fields are not documented, so it is kept as it is
             return (Outcome(Kind.FAILURE, json.dumps(events[-1], ensure_ascii=False)) if exit_code
                     else unclear("a failed turn contradicts the exit code"))

@@ -36,6 +36,7 @@ EXHAUSTED = {Kind.CONFIRMED_EXHAUSTED: (Availability.CONFIRMED_EXHAUSTED, PauseR
              Kind.SUSPECTED_EXHAUSTED: (Availability.SUSPECTED_EXHAUSTED, PauseReason.SUSPECTED_EXHAUSTED)}
 EXHAUSTED_REASON = dict(EXHAUSTED.values())
 BLOCKING = set(EXHAUSTED_REASON)
+UNPROVEN = "it is unresolved whether an earlier limit was lost, and nothing in this prototype can establish that"
 
 
 class UnsafeSandbox(Exception):
@@ -101,6 +102,11 @@ def make_sandbox() -> tuple[Path, tuple[int, ...]]:
     return sandbox, made
 
 
+def strength(quota: Quota) -> tuple[bool, datetime]:
+    """Of several blocks, a confirmed one counts before a later suspicion."""
+    return quota.availability is Availability.CONFIRMED_EXHAUSTED, quota.observed_at
+
+
 def note_cleanup(error: BaseException, problem: str) -> None:
     """A failed cleanup is reported with the first error, not instead of it."""
     if problem:
@@ -156,7 +162,7 @@ class RealDispatcher:
         exhausted = [each for each in (held, self._from_history(role), self._from_account(role))
                      if each and each.availability in BLOCKING]
         if exhausted:
-            return max(exhausted, key=lambda each: each.observed_at)
+            return max(exhausted, key=strength)
         if unrecorded:
             return Quota(Availability.SUSPECTED_EXHAUSTED, now, "ATM", "a limit could not be recorded")
         if held is None or held.availability is Availability.UNKNOWN:
@@ -167,12 +173,9 @@ class RealDispatcher:
 
     def _from_history(self, role: Role) -> Quota | None:
         """The last exhausted limit in this database. Later runs do not end it, whatever their result."""
-        records = [event for task in self._store.tasks() if task.role is role for event in self._store.events(task.id)
-                   if reports_exhaustion(event)]
-        if not records:
-            return None
-        last = max(records, key=lambda each: each.id)
-        return self._exhausted_quota(last.details.get("observation"), datetime.fromisoformat(last.at))
+        return max((self._exhausted_quota(event.details.get("observation"), datetime.fromisoformat(event.at))
+                    for task in self._store.tasks() if task.role is role for event in self._store.events(task.id)
+                    if reports_exhaustion(event)), key=strength, default=None)
 
     def _from_account(self, role: Role) -> Quota | None:
         """The last exhausted limit in any database of this account, or a run whose end was never recorded."""
@@ -198,7 +201,7 @@ class RealDispatcher:
             except (ValueError, RecursionError):
                 seen = None
             found.append(self._exhausted_quota(seen, now))
-        return max(found, key=lambda each: each.observed_at, default=None)
+        return max(found, key=strength, default=None)
 
     @staticmethod
     def _account_file(role: Role) -> Path:
@@ -215,7 +218,10 @@ class RealDispatcher:
         return Quota(Availability.SUSPECTED_EXHAUSTED, at, "ATM", "unreadable record of an exhausted limit")
 
     def _remember(self, role: Role, quota: Quota) -> bool:
-        """False if the account record could not be written and read back. Then the block is shared in another way."""
+        """False if the account record could not be written and read back. Then the block is shared in another way.
+
+        In either case it returns only when every launch either sees the block or was started before.
+        """
         text = json.dumps(quota.as_dict())
         try:
             with account_guard():  # a launch in progress either sees this block or is past its last check
@@ -228,6 +234,11 @@ class RealDispatcher:
         except (OSError, ValueError, UnsafeSandbox):
             self._observations[role] = quota
         self._remember_elsewhere(role, quota)
+        try:
+            process.wait_for_handoff()
+        except OSError:
+            process.latch(role.value, block=True)
+            raise
         return False
 
     @staticmethod
@@ -248,7 +259,7 @@ class RealDispatcher:
         try:
             process.latch(role.value, block=True)
         except OSError:
-            pass  # this dispatcher and its journal still block, and a launch of its own keeps its claim
+            pass  # this process and its journal still block, and a launch of its own keeps its claim
 
     def _keep_in_journal(self, role: Role, reason: PauseReason, details: dict[str, object]) -> None:
         """Keep an exhausted limit that no task of its own can hold, e.g. because the task was cancelled.
@@ -275,6 +286,8 @@ class RealDispatcher:
         blocked = self.quota(role)
         if blocked.availability in BLOCKING:
             raise LaunchBlocked(f"{role.value} quota became {blocked.availability.value} before the start")
+        if not process.continuous(role.value):
+            raise LaunchBlocked(UNPROVEN)
         text = json.dumps(Quota(Availability.SUSPECTED_EXHAUSTED, datetime.now(timezone.utc), "ATM",
                                 f"the end of real run {uuid.uuid4()} was not recorded").as_dict())
         try:
@@ -364,6 +377,8 @@ class RealDispatcher:
         elif quota.availability is Availability.UNKNOWN and not (valid and ticket.accept_unknown_quota):
             reasons.append(f"{task.role.value} quota is unknown ({quota.detail or quota.source}) and the owner has not "
                            "accepted that for this launch")
+        if not process.continuous(task.role.value):
+            reasons.append(UNPROVEN)
         try:
             check_root(SANDBOX_ROOT)
         except (UnsafeSandbox, OSError) as error:
@@ -408,23 +423,26 @@ class RealDispatcher:
             def changed() -> str:
                 if not self._live(task_id, run):
                     return "cancelled"
-                current = self.quota(task.role).availability
-                if current in BLOCKING:
-                    return f"the quota became {current.value} before the start"
-                if not self._account_file(task.role).exists():
-                    return "the account record of this run is missing"
                 if identity(program) != approved:
                     return "the program file changed before the start"
                 check_sandbox(SANDBOX_ROOT, sandbox)
                 if identity(sandbox) != made:
                     return "the sandbox folder was replaced"
+                # Late, because a block can be written without the guard. One that is even later waits for the start
+                current = self.quota(task.role).availability
+                if current in BLOCKING:
+                    return f"the quota became {current.value} before the start"
+                if not self._account_file(task.role).exists():
+                    return "the account record of this run is missing"
+                if not process.continuous(task.role.value):
+                    return UNPROVEN
                 # Last, because every check above can take time: files and the database may be slow or locked
                 if (quota.availability is Availability.AVAILABLE
                         and datetime.now(timezone.utc) - quota.observed_at > MAX_QUOTA_AGE):
                     return "the quota observation became stale before the start"
                 return "the permission expired before the start" if time.monotonic() >= ticket.expires else ""
 
-            passed = []
+            entered = []
 
             @contextmanager
             def gate() -> Iterator[None]:
@@ -433,13 +451,13 @@ class RealDispatcher:
                     reason = changed()
                     if reason:
                         raise NotStarted(reason)
+                    entered.append(True)  # before the program is allowed to run, so also if that fails half-way
                     yield
-                    passed.append(True)
 
             try:
                 finished = self._execute(lambda: run_process(command, sandbox, environment, prompt, self._timeout, gate,
                                                              lambda: self._live(task_id, run)), sandbox, made,
-                                         lambda: len(passed) > 1)
+                                         lambda: len(entered) > 1)
                 return self._settle(adapter, task, run, finished)
             except BaseException:
                 self._store._abandon(task_id)  # stays running until the owner calls recover or cancels it
@@ -457,9 +475,10 @@ class RealDispatcher:
         try:
             finished = start()
         except NotStarted as error:
-            finished = Finished(None, b"", str(error))
+            finished = Finished(None, b"", str(error), started=False)
         except Exception as error:  # only the type: the text may contain paths
-            finished = Finished(None, b"", f"the program could not be run: {type(error).__name__}", started())
+            ran = started()
+            finished = Finished(None, b"", f"the program could not be run: {type(error).__name__}", ran, ran)
         finally:
             problem = remove_sandbox(sandbox, made)
         return replace(finished, stopped=finished.stopped or problem)
@@ -467,7 +486,7 @@ class RealDispatcher:
     def _settle(self, adapter: Adapter, task: Task, run: int, finished: Finished) -> Task:
         """A reported or possibly hidden limit is remembered, even if the task was cancelled or the run stopped."""
         if finished.stopped:
-            outcome = adapter.interpret_stopped(finished.stopped, finished.output, finished.lost)
+            outcome = adapter.interpret_stopped(finished.stopped, finished.exit_code, finished.output, finished.lost)
         else:
             outcome = adapter.interpret(finished.exit_code, finished.output)
         if outcome.kind in EXHAUSTED:
@@ -479,9 +498,9 @@ class RealDispatcher:
             if not self._close(task, run, lambda: self._store.pause(task.id, reason, details)):
                 self._keep_in_journal(task.role, reason, details)
             return self._store.get_task(task.id)  # the claim is replaced by the limit, or stays if that failed
-        if outcome.unresolved:
+        if outcome.unresolved and finished.started:
             suspicion = Quota(Availability.SUSPECTED_EXHAUSTED, datetime.now(timezone.utc), f"{adapter.name} output",
-                              "the output may have hidden a limit")
+                              "the output is not a complete and consistent answer, so a limit may have been missed")
             everywhere = self._remember(task.role, suspicion)
             self._close(task, run, lambda: self._interrupt(task.id, run, outcome.text, finished.exit_code))
             self._keep_in_journal(task.role, PauseReason.SUSPECTED_EXHAUSTED, {

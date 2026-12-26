@@ -25,10 +25,10 @@ CREATE_SUSPENDED = 0x4
 KILL_ON_JOB_CLOSE = 0x2000
 EXTENDED_LIMIT_INFORMATION = 9
 ERROR_ALREADY_EXISTS = 183
-WAIT_OBJECT_0, WAIT_ABANDONED, WAIT_TIMEOUT = 0, 0x80, 0x102
+WAIT_OBJECT_0, WAIT_ABANDONED = 0, 0x80
 GUARD_SECONDS = 10
 _guard = RLock()
-_latches: dict[str, int] = {}  # name -> handle, never closed: see `latch`
+_events: dict[str, int] = {}  # name -> handle, never closed, so that an event lasts as long as this process
 _latched: set[str] = set()
 
 
@@ -114,28 +114,68 @@ def account_guard() -> Iterator[None]:
         _guard.release()
 
 
+def wait_for_handoff() -> None:
+    """Wait, without a limit, until no launch is between its last check and its start.
+
+    A block that was written without the guard may be too late for that check. So nobody may be told that it is
+    recorded before that launch is over. Raises OSError if Windows refuses.
+    """
+    while True:
+        try:
+            with account_guard():
+                return
+        except TimeoutError:
+            continue
+
+
+def shared_event(name: str) -> int:
+    """A named Windows event, clear when it is made, or 0 on another system. It is gone when no process uses it."""
+    if not _events.get(name) and sys.platform == "win32":
+        handle = windows_function("kernel32", "CreateEventW", wintypes.HANDLE, wintypes.LPVOID, wintypes.BOOL,
+                                  wintypes.BOOL, wintypes.LPCWSTR)(None, True, False, name)
+        if not handle:
+            raise OSError("a shared event could not be opened")
+        _events[name] = handle
+    return _events.get(name, 0)
+
+
+def is_set(event: int) -> bool:
+    return bool(event) and windows_function("kernel32", "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE,
+                                            wintypes.DWORD)(event, 0) == WAIT_OBJECT_0
+
+
+def continuous(role: str) -> bool:
+    """Whether it is established that no limit of this role was lost before now. If not, nothing may be launched.
+
+    A limit that no shared file could hold leaves no trace once every ATM process has ended, so a missing record never
+    proves that there was no limit. The proof is a shared event, which is clear whenever the first process opens it and
+    which `latch` clears. **Nothing in ATM sets it**: that needs a decision of the owner that ATM cannot confirm yet.
+    Only the tests set it.
+    """
+    with _guard:
+        try:
+            return is_set(shared_event(f"{RUN_NAME}-continuity-{role}")) and not latch(role)
+        except OSError:
+            return False
+
+
 def latch(role: str, block: bool = False) -> bool:
     """Whether a limit of this role could not be recorded in any shared file. `block` reports one. Nothing ends it.
 
-    The last resort. It reaches every ATM process on this computer, but lasts only while one that has used it runs.
-    A launch in progress keeps its own record on disk if it sees this. Raises OSError if Windows refuses.
+    It tells every ATM process on this computer why it is blocked, but only while one that has used it runs. What
+    blocks after that is that `continuous` is no longer true. Raises OSError if Windows refuses.
     """
     name = f"{RUN_NAME}-unrecorded-{role}"
     with _guard:
-        handle = _latches.get(name)
-        if not handle and sys.platform == "win32":
-            handle = windows_function("kernel32", "CreateEventW", wintypes.HANDLE, wintypes.LPVOID, wintypes.BOOL,
-                                      wintypes.BOOL, wintypes.LPCWSTR)(None, True, False, name)
-            if not handle:
-                raise OSError("the shared block could not be opened")
-            _latches[name] = handle
         if block:
             _latched.add(name)  # also blocks this process if Windows refuses
-            if handle and not windows_function("kernel32", "SetEvent", wintypes.BOOL, wintypes.HANDLE)(handle):
-                raise OSError("the shared block could not be set")
-        return name in _latched or bool(handle) and windows_function(
-            "kernel32", "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)(
-            handle, 0) != WAIT_TIMEOUT
+            proof = shared_event(f"{RUN_NAME}-continuity-{role}")
+            if proof and not windows_function("kernel32", "ResetEvent", wintypes.BOOL, wintypes.HANDLE)(proof):
+                raise OSError("the shared proof could not be withdrawn")
+        event = shared_event(name)
+        if block and event and not windows_function("kernel32", "SetEvent", wintypes.BOOL, wintypes.HANDLE)(event):
+            raise OSError("the shared block could not be set")
+        return name in _latched or is_set(event)
 
 
 class Job:
@@ -185,6 +225,7 @@ class Finished:
     output: bytes
     stopped: str = ""  # why the run cannot be trusted as complete, or empty
     lost: bool = False  # part of the output may be missing
+    started: bool = True  # False only if it is certain that the program did not run any code
 
 
 class Streams:
