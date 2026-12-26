@@ -55,7 +55,7 @@ The whole event history is checked against the rules below and against each task
 | paused | queued, cancelled |
 | completed, failed, cancelled | nothing |
 
-- `Orchestrator.dispatch` is the only supported way to start and finish a run. The store has no public method for either; underscore methods are internal, which Python does not enforce.
+- `Orchestrator.dispatch` is the only supported way to start and finish an emulated run, and `RealDispatcher.launch` a real one. The store has no public method for either; underscore methods are internal, which Python does not enforce.
 - Only a valid successful result from the current run completes a task. A wrong result type, a non-Boolean `success` or empty text fails the task and raises an error.
 - An interrupted run can never be finished later, even through the same database connection.
 - The database also refuses `completed` without a result.
