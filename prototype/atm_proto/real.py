@@ -1,39 +1,41 @@
-"""Gated launches of real CLIs. Disabled by default, and nothing in this prototype enables it.
+"""Launches of real CLIs, with every check in place but no way to use them: see REAL_LAUNCHES_AVAILABLE.
 
 A launch goes through the same Store and state machine as an emulator run, but its event says `"emulated": false`.
-There is no retry, queue or fallback, and one run at a time on this computer.
+There is no retry, queue or fallback, and one run at a time on this computer. The checks of paths, environment and
+processes catch mistakes. They do not confine a program that runs under the user's own account.
 """
+import json
 import os
-import sys
+import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from stat import FILE_ATTRIBUTE_REPARSE_POINT
+from threading import Lock
 
-from .adapters import Adapter, ClaudeCode, CodexCli, Kind, Outcome, clean
+from . import process
+from .adapters import Adapter, ClaudeCode, CodexCli, Kind, Outcome, clean, parse
 from .models import (Availability, EmulatorResult, InvalidTransition, PauseReason, Quota, Role, Status, Task,
                      UnorderedQuota, utc_text)
-from .process import run_process
+from .process import Finished, LaunchBlocked, NotStarted, only_run, run_process
 from .store import Store
-from .validation import read_quota
+from .validation import MAX_QUOTA_AGE, TICKET_LIFETIME, read_quota
 
-MAX_QUOTA_AGE = timedelta(minutes=5)
-AUTHORIZATION_SECONDS = 120
+# Also holds the account-wide records of exhausted limits. Callers cannot choose another folder.
+SANDBOX_ROOT = Path(tempfile.gettempdir()).resolve() / "atm-synthetic-sandbox"
+# Decided by role and not by the adapter, so that no other adapter can lift it
+UNCONFINED = {Role.CODEX: "its read-only mode is not documented to keep file reads inside the sandbox folder"}
 # The CLIs find their own sign-in through the profile folders. ATM never reads it. API keys are not passed on.
 ENVIRONMENT = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA",
                "LOCALAPPDATA", "PROGRAMDATA")
 EXHAUSTED = {Kind.CONFIRMED_EXHAUSTED: (Availability.CONFIRMED_EXHAUSTED, PauseReason.CONFIRMED_EXHAUSTED),
              Kind.SUSPECTED_EXHAUSTED: (Availability.SUSPECTED_EXHAUSTED, PauseReason.SUSPECTED_EXHAUSTED)}
 BLOCKING = {availability for availability, _ in EXHAUSTED.values()}
-
-
-class LaunchBlocked(Exception):
-    """At least one condition for a real launch is not met. The task was not changed."""
 
 
 class UnsafeSandbox(Exception):
@@ -75,196 +77,301 @@ def safe_environment(sandbox: Path) -> dict[str, str]:
             "PATH": f"{system};{system / 'WindowsPowerShell' / 'v1.0'}", "TEMP": str(sandbox), "TMP": str(sandbox)}
 
 
-@contextmanager
-def only_run(root: Path) -> Iterator[None]:
-    """Windows releases the lock when its owner ends, even after a crash."""
-    import msvcrt
-    check_root(root)
-    root.mkdir(exist_ok=True)
-    with open(root / "launch.lock", "ab") as file:
-        file.seek(0)
+def identity(path: Path) -> tuple[int, ...]:
+    """Changes when the file is replaced or rewritten, or the folder is replaced."""
+    seen = path.lstat()
+    return (seen.st_dev, seen.st_ino, *((seen.st_size, seen.st_mtime_ns) if path.is_file() else ()))
+
+
+def make_sandbox() -> tuple[Path, tuple[int, ...]]:
+    check_root(SANDBOX_ROOT)
+    SANDBOX_ROOT.mkdir(exist_ok=True)
+    sandbox = SANDBOX_ROOT / str(uuid.uuid4())
+    sandbox.mkdir()
+    made = identity(sandbox)
+    try:
+        check_sandbox(SANDBOX_ROOT, sandbox)
+    except BaseException:
+        remove_sandbox(sandbox, made)
+        raise
+    return sandbox, made
+
+
+def remove_sandbox(sandbox: Path, made: tuple[int, ...]) -> str:
+    """Remove only the folder that ATM made, with what the run left in it. Never raises an ordinary error."""
+    for attempt in range(10):  # Windows may release the files of an ended program a moment later
         try:
-            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            if identity(sandbox) != made or is_link(sandbox):
+                return "the sandbox folder was replaced"
+            shutil.rmtree(sandbox)
+            return ""
         except OSError:
-            raise LaunchBlocked("another real run is active") from None
-        try:
-            yield
-        finally:
-            file.seek(0)
-            msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+            time.sleep(0.05)
+    return "the sandbox folder could not be removed"
 
 
 @dataclass(frozen=True, eq=False)
-class Authorization:
-    """The owner's permission for one launch of one task. It is never stored."""
+class LaunchTicket:
+    """Limits a caller to one launch of one queued task. It is NOT proof that the owner agreed: any code can ask for it.
+
+    It is never stored.
+    """
     task_id: str
     role: Role
-    override_unknown_quota: bool
+    queued_event: int
+    accept_unknown_quota: bool
     at: datetime
     expires: float
 
 
 class RealDispatcher:
-    def __init__(self, store: Store, adapters: Iterable[Adapter] | None = None, root: Path | None = None,
-                 enabled: bool = False, timeout: float = 300) -> None:
-        self._store, self._enabled, self._timeout = store, enabled, timeout
+    def __init__(self, store: Store, adapters: Iterable[Adapter] | None = None, timeout: float = 300) -> None:
+        self._store, self._timeout = store, timeout
         self._adapters = {each.role: each for each in ((ClaudeCode(), CodexCli()) if adapters is None else adapters)}
-        self._root = root or Path(tempfile.gettempdir()).resolve() / "atm-synthetic-sandbox"
         self._observations: dict[Role, Quota] = {}
-        self._authorization: Authorization | None = None
+        self._ticket: LaunchTicket | None = None
+        self._ticket_lock = Lock()
 
     def quota(self, role: Role) -> Quota:
-        """No CLI reports its remaining quota, so this is unknown unless a run or the owner supplied an observation."""
-        known = [each for each in (self._observations.get(role), self._last_exhaustion(role)) if each]
-        now = datetime.now(timezone.utc)
-        if not known:
-            return Quota(Availability.UNKNOWN, now, "ATM", "no observation supplied")
-        latest = max(known, key=lambda each: (each.observed_at, each.availability in BLOCKING))
-        fresh = timedelta(0) <= now - latest.observed_at <= MAX_QUOTA_AGE
-        if latest.availability is Availability.AVAILABLE and not fresh:
-            return Quota(Availability.UNKNOWN, now, "ATM", "the last observation is stale")
-        return latest
+        """No CLI reports its remaining quota, so this is unknown unless a run or the caller supplied an observation.
 
-    def _last_exhaustion(self, role: Role) -> Quota | None:
-        """From the event history, so that a restart does not forget it. A later real run replaces it."""
-        events = [event for task in self._store.tasks() if task.role is role for event in self._store.events(task.id)]
-        last = None
-        for event in sorted(events, key=lambda each: each.id):
-            if event.to_status is Status.RUNNING and event.details.get("emulated") is False:
-                last = None
-            elif event.to_status is Status.PAUSED and "exhausted_agent" in event.details:
-                try:
-                    last = read_quota(event.details["observation"])
-                    if last.availability not in BLOCKING:
-                        raise ValueError("not an exhausted state")
-                except (ValueError, TypeError, LookupError):
-                    last = Quota(Availability.SUSPECTED_EXHAUSTED, datetime.fromisoformat(event.at), "event history",
-                                 "unreadable exhaustion record")
-        return last
+        An exhausted state never ends here, because nothing in this prototype can reliably show that it is over.
+        """
+        held, now = self._observations.get(role), datetime.now(timezone.utc)
+        exhausted = [each for each in (held, self._from_history(role), self._from_account(role))
+                     if each and each.availability in BLOCKING]
+        if exhausted:
+            return max(exhausted, key=lambda each: each.observed_at)
+        if held is None or held.availability is Availability.UNKNOWN:
+            return Quota(Availability.UNKNOWN, now, "ATM", "no observation supplied")
+        if not timedelta(0) <= now - held.observed_at <= MAX_QUOTA_AGE:
+            return Quota(Availability.UNKNOWN, now, "ATM", "the last observation is stale")
+        return held
+
+    def _from_history(self, role: Role) -> Quota | None:
+        """The last exhausted limit in this database. Later runs do not end it, whatever their result."""
+        records = [event for task in self._store.tasks() if task.role is role for event in self._store.events(task.id)
+                   if event.to_status is Status.PAUSED and "exhausted_agent" in event.details]
+        if not records:
+            return None
+        last = max(records, key=lambda each: each.id)
+        return self._exhausted_quota(last.details.get("observation"), datetime.fromisoformat(last.at))
+
+    def _from_account(self, role: Role) -> Quota | None:
+        """The last exhausted limit in any database of this account."""
+        try:
+            text = self._account_file(role).read_text("utf-8")
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            text = ""
+        try:
+            seen = json.loads(text)
+        except (ValueError, RecursionError):
+            seen = None
+        return self._exhausted_quota(seen, datetime.now(timezone.utc))
+
+    @staticmethod
+    def _account_file(role: Role) -> Path:
+        return SANDBOX_ROOT / f"exhausted-{role.value}.json"
+
+    @staticmethod
+    def _exhausted_quota(seen: object, at: datetime) -> Quota:
+        try:
+            quota = read_quota(seen)
+            if quota.availability in BLOCKING:
+                return quota
+        except (ValueError, TypeError, LookupError, OverflowError):
+            pass
+        return Quota(Availability.SUSPECTED_EXHAUSTED, at, "ATM", "unreadable record of an exhausted limit")
+
+    def _remember(self, role: Role, quota: Quota) -> bool:
+        """False if the account-wide record could not be written. This dispatcher and the task's history still block."""
+        self._observations[role] = quota
+        try:
+            check_root(SANDBOX_ROOT)
+            SANDBOX_ROOT.mkdir(exist_ok=True)
+            self._account_file(role).write_text(json.dumps(quota.as_dict()), "utf-8")
+        except (OSError, UnsafeSandbox):
+            return False
+        return True
 
     def record_quota(self, role: Role, quota: Quota) -> None:
-        """Only a newer observation counts, and not knowing does not end an exhausted state."""
-        held = self.quota(role)
+        """An observation from the caller. It can report an exhausted limit, but cannot end one."""
         if quota.observed_at > datetime.now(timezone.utc):
             raise UnorderedQuota("observation time is in the future")
-        if held.availability in BLOCKING and (quota.observed_at <= held.observed_at
-                                              or quota.availability is Availability.UNKNOWN):
-            raise UnorderedQuota("this observation cannot replace an exhausted state")
+        if quota.availability in BLOCKING:
+            self._remember(role, quota)
+            return
+        if self.quota(role).availability in BLOCKING:
+            raise UnorderedQuota("an exhausted state cannot be ended by an observation from the caller")
         if role in self._observations and quota.observed_at < self._observations[role].observed_at:
             raise UnorderedQuota("older than the observation already held")
         self._observations[role] = quota
 
-    def authorize(self, task_id: str, role: Role, override_unknown_quota: bool) -> Authorization:
-        """Call this only for a direct decision of the owner. It replaces any earlier unused permission."""
-        if type(override_unknown_quota) is not bool:
+    def issue_ticket(self, task_id: str, role: Role, accept_unknown_quota: bool) -> LaunchTicket:
+        """Replaces any earlier unused ticket."""
+        if type(accept_unknown_quota) is not bool:
             raise TypeError("the quota decision must be True or False")
-        self._authorization = Authorization(task_id, role, override_unknown_quota, datetime.now(timezone.utc),
-                                            time.monotonic() + AUTHORIZATION_SECONDS)
-        return self._authorization
+        ticket = LaunchTicket(task_id, role, self._store.events(task_id)[-1].id, accept_unknown_quota,
+                              datetime.now(timezone.utc), time.monotonic() + TICKET_LIFETIME.total_seconds())
+        with self._ticket_lock:
+            self._ticket = ticket
+        return ticket
 
     def blocks(self, task_id: str) -> list[str]:
         """Every reason why this task cannot be launched now. Starts nothing and changes nothing."""
         task = self._store.get_task(task_id)
-        return self._reasons(task, self._authorization, self.quota(task.role))
+        return self._check(task, self._ticket, self.quota(task.role))[0]
 
-    def _reasons(self, task: Task, authorization: Authorization | None, quota: Quota) -> list[str]:
-        reasons, adapter = [], self._adapters.get(task.role)
-        if not self._enabled:
-            reasons.append("real execution is disabled in this version")
-        if sys.platform != "win32":
-            reasons.append("real execution is supported on Windows only")
+    def _check(self, task: Task, ticket: LaunchTicket | None, quota: Quota) -> tuple[list[str], Path | None]:
+        """The reasons against a launch, and the one program file that was checked."""
+        reasons, adapter, program = [], self._adapters.get(task.role), None
+        if not process.REAL_LAUNCHES_AVAILABLE:
+            reasons.append("real execution is disabled, because this prototype has no trusted way to confirm a "
+                           "decision of the owner")
         if task.status is not Status.QUEUED:
             reasons.append(f"the task is {task.status.value}, not queued")
+        if task.role in UNCONFINED:
+            reasons.append(f"{task.role.value} cannot be confined: {UNCONFINED[task.role]}")
         if adapter is None:
             reasons.append(f"no real CLI is configured for {task.role.value}")
         else:
-            if adapter.find() is None:
+            found = adapter.find()
+            try:
+                program = found.resolve(strict=True) if found else None
+            except OSError:
+                program = None
+            if program is None:
                 reasons.append(f"{adapter.name} was not found")
-            if adapter.unconfined:
-                reasons.append(f"{adapter.name} cannot be confined: {adapter.unconfined}")
-        valid = (authorization is not None and authorization is self._authorization
-                 and (authorization.task_id, authorization.role) == (task.id, task.role)
-                 and time.monotonic() < authorization.expires)
+        valid = (ticket is not None and time.monotonic() < ticket.expires and (
+            ticket.task_id, ticket.role, ticket.queued_event) == (task.id, task.role,
+                                                                  self._store.events(task.id)[-1].id))
         if not valid:
             reasons.append("the owner has not authorized this launch")
         if quota.availability in BLOCKING:
             reasons.append(f"{task.role.value} quota is {quota.availability.value}; "
                            f"{quota.recovery_text(datetime.now(timezone.utc))}")
-        elif quota.availability is Availability.UNKNOWN and not (valid and authorization.override_unknown_quota):
+        elif quota.availability is Availability.UNKNOWN and not (valid and ticket.accept_unknown_quota):
             reasons.append(f"{task.role.value} quota is unknown ({quota.detail or quota.source}) and the owner has not "
                            "accepted that for this launch")
         try:
-            check_root(self._root)
+            check_root(SANDBOX_ROOT)
         except (UnsafeSandbox, OSError) as error:
             reasons.append(f"the sandbox is not valid: {error}")
-        return reasons
+        return reasons, program
 
-    def launch(self, task_id: str, authorization: Authorization) -> Task:
-        """Run a queued task once. Any attempt uses up the permission, even a blocked one."""
+    def launch(self, task_id: str, ticket: LaunchTicket | None) -> Task:
+        """Run a queued task once. The ticket is used up first, so no later error can leave it usable."""
+        with self._ticket_lock:
+            held, self._ticket = self._ticket, None
         task = self._store.get_task(task_id)
         quota = self.quota(task.role)
-        reasons = self._reasons(task, authorization, quota)
-        self._authorization = None
+        reasons, program = self._check(task, ticket if ticket is held else None, quota)
         if reasons:
             raise LaunchBlocked("; ".join(reasons))
+        self._observations.pop(task.role, None)  # an earlier observation says nothing about the time after this run
         adapter = self._adapters[task.role]
-        with only_run(self._root):
-            sandbox = self._root / str(uuid.uuid4())
-            sandbox.mkdir()
-            check_sandbox(self._root, sandbox)
-            command = [str(adapter.find()), *adapter.arguments(sandbox)]
-            environment = safe_environment(sandbox)
-            running, run = self._store._start(task_id, {
-                "agent": task.role.value, "emulated": False, "quota": quota.as_dict(),
-                "quota_override": quota.availability is Availability.UNKNOWN,
-                "authorized_at": utc_text(authorization.at)})
+        with only_run():
+            approved = identity(program)
+            sandbox, made = make_sandbox()
             try:
-                return self._run(adapter, running, run, command, sandbox, environment)
+                command = [str(program), *adapter.arguments(sandbox)]
+                environment, prompt = safe_environment(sandbox), adapter.prompt(task)
+                run = self._store._start(task_id, {
+                    "agent": task.role.value, "emulated": False, "quota": quota.as_dict(),
+                    "quota_override": quota.availability is Availability.UNKNOWN,
+                    "ticket_at": utc_text(ticket.at)})[1]
+            except InvalidTransition:
+                remove_sandbox(sandbox, made)
+                raise LaunchBlocked("the task changed before the start") from None
+            except BaseException:
+                remove_sandbox(sandbox, made)
+                raise
+
+            def changed() -> str:
+                if not self._live(task_id, run):
+                    return "cancelled"
+                if time.monotonic() >= ticket.expires:
+                    return "the permission expired before the start"
+                if (quota.availability is Availability.AVAILABLE
+                        and datetime.now(timezone.utc) - quota.observed_at > MAX_QUOTA_AGE):
+                    return "the quota observation became stale before the start"
+                if identity(program) != approved:
+                    return "the program file changed before the start"
+                check_sandbox(SANDBOX_ROOT, sandbox)
+                return "" if identity(sandbox) == made else "the sandbox folder was replaced"
+
+            @contextmanager
+            def gate() -> Iterator[None]:
+                with self._store._transaction():  # a cancellation is either seen here or waits until the start is over
+                    reason = changed()
+                    if reason:
+                        raise NotStarted(reason)
+                    yield
+
+            try:
+                finished = self._execute(lambda: run_process(command, sandbox, environment, prompt, self._timeout, gate,
+                                                             lambda: self._live(task_id, run)), sandbox, made)
+                return self._settle(adapter, task, run, finished)
             except BaseException:
                 self._store._abandon(task_id)  # stays running until the owner calls recover or cancels it
                 raise
-            finally:
-                try:
-                    sandbox.rmdir()
-                except OSError:
-                    pass  # files left by the run are kept for review
 
-    def _run(self, adapter: Adapter, task: Task, run: int, command: list[str], sandbox: Path,
-             environment: dict[str, str]) -> Task:
-        def wanted() -> bool:  # another connection, such as the window, may cancel the task
-            return self._store.get_task(task.id).status is Status.RUNNING
+    def _live(self, task_id: str, run: int) -> bool:
+        """Another connection, such as the window, may cancel the task at any time."""
+        return self._store.events(task_id)[-1].id == run
 
+    @staticmethod
+    def _execute(start: Callable[[], Finished], sandbox: Path, made: tuple[int, ...]) -> Finished:
         try:
-            finished = run_process(command, sandbox, environment, adapter.prompt(task), self._timeout, wanted)
-        except OSError as error:
-            return self._interrupted(task, run, f"the program could not be run: {type(error).__name__}", None)
-        if not wanted():
-            self._store._abandon(task.id)
-            return self._store.get_task(task.id)
+            finished = start()
+        except NotStarted as error:
+            finished = Finished(None, b"", str(error))
+        except Exception as error:  # only the type: the text may contain paths
+            finished = Finished(None, b"", f"the program could not be run: {type(error).__name__}")
+        finally:
+            problem = remove_sandbox(sandbox, made)
+        return replace(finished, stopped=finished.stopped or problem)
+
+    def _settle(self, adapter: Adapter, task: Task, run: int, finished: Finished) -> Task:
+        """A reported limit is remembered even if the task was cancelled or the run was stopped."""
         if finished.stopped:
-            return self._interrupted(task, run, finished.stopped, finished.exit_code)
-        outcome = adapter.interpret(finished.exit_code, finished.output)
-        if outcome.kind is Kind.AMBIGUOUS:
-            return self._interrupted(task, run, outcome.text, finished.exit_code)
+            outcome = (adapter.limit(parse(finished.output)[0])
+                       or Outcome(Kind.AMBIGUOUS, finished.stopped))
+        else:
+            outcome = adapter.interpret(finished.exit_code, finished.output)
         if outcome.kind in EXHAUSTED:
-            return self._exhausted(task, run, adapter, outcome)
-        return self._store._finish(task.id, run, EmulatorResult(outcome.kind is Kind.SUCCESS, clean(outcome.text)))
+            availability, reason = EXHAUSTED[outcome.kind]
+            observation = Quota(availability, datetime.now(timezone.utc), f"{adapter.name} output", clean(outcome.text))
+            everywhere = self._remember(task.role, observation)
+            return self._close(task, run, lambda: self._store.pause(task.id, reason, {
+                "real_run": run, "exhausted_agent": task.role.value, "limit_type": clean(outcome.limit_type),
+                "account_record": everywhere, "observation": observation.as_dict()}))
+        if outcome.kind is Kind.AMBIGUOUS:
+            return self._close(task, run, lambda: self._interrupt(task.id, run, outcome.text, finished.exit_code))
+        result = EmulatorResult(outcome.kind is Kind.SUCCESS, clean(outcome.text))
+        return self._close(task, run, lambda: self._store._finish(task.id, run, result))
 
-    def _interrupted(self, task: Task, run: int, cause: str, exit_code: int | None) -> Task:
-        return self._store.pause(task.id, PauseReason.INTERRUPTED,
+    def _close(self, task: Task, run: int, change: Callable[[], Task]) -> Task:
+        """If the task was cancelled meanwhile, that stands."""
+        if self._live(task.id, run):
+            try:
+                return change()
+            except InvalidTransition:
+                if self._live(task.id, run):
+                    raise
+        self._store._abandon(task.id)
+        return self._store.get_task(task.id)
+
+    def _interrupt(self, task_id: str, run: int, cause: str, exit_code: int | None) -> Task:
+        return self._store.pause(task_id, PauseReason.INTERRUPTED,
                                  {"real_run": run, "cause": cause, "exit_code": exit_code})
-
-    def _exhausted(self, task: Task, run: int, adapter: Adapter, outcome: Outcome) -> Task:
-        availability, reason = EXHAUSTED[outcome.kind]
-        observation = Quota(availability, datetime.now(timezone.utc), f"{adapter.name} output", clean(outcome.text))
-        return self._store.pause(task.id, reason, {
-            "real_run": run, "exhausted_agent": task.role.value, "limit_type": clean(outcome.limit_type),
-            "observation": observation.as_dict()})
 
     def recover(self, task_id: str) -> Task:
         """After a crash of ATM: pause a real run that nobody is watching. It is not requeued or repeated."""
         last = self._store.events(task_id)[-1]
         if last.to_status is not Status.RUNNING or last.details.get("emulated") is not False:
             raise InvalidTransition("only an interrupted real run can be recovered")
-        with only_run(self._root):
-            return self._interrupted(self._store.get_task(task_id), last.id, "ATM stopped during the run", None)
+        with only_run():
+            return self._interrupt(task_id, last.id, "ATM stopped during the run", None)

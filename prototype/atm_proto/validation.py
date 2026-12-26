@@ -9,7 +9,7 @@ import json
 import sqlite3
 import uuid
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from math import isfinite
 
 from .models import (TRANSITIONS, Availability, EmulatorResult, Event, InvalidResult, PauseReason, Quota, Status, Task,
@@ -18,6 +18,12 @@ from .orchestrator import BLOCKS
 from .store import SCHEMA, Store
 
 DISPATCH_KEYS = {"agent", "emulated", "quota"}
+REAL_PAUSE_KEYS = {"real_run", "cause", "exit_code", "exhausted_agent", "limit_type", "account_record", "observation"}
+EXHAUSTED_REASONS = {PauseReason.CONFIRMED_EXHAUSTED: Availability.CONFIRMED_EXHAUSTED,
+                     PauseReason.SUSPECTED_EXHAUSTED: Availability.SUSPECTED_EXHAUSTED}
+MAX_QUOTA_AGE = timedelta(minutes=5)
+TICKET_LIFETIME = timedelta(minutes=2)
+WRITING_TIME = timedelta(seconds=30)  # between the last check of a real launch and its event, e.g. for a busy database
 
 
 def require(condition: bool, message: str) -> None:
@@ -139,6 +145,10 @@ def details_match(task: Task, event: Event, previous: Event | None) -> bool:
         case Status.PAUSED:
             reason = PauseReason(details["reason"])
             notes = {key: value for key, value in details.items() if key != "reason"}
+            if previous.to_status is Status.RUNNING and previous.details.get("emulated") is False and (
+                    REAL_PAUSE_KEYS & notes.keys() or reason in BLOCKS.values()):
+                check_real_pause(task, event, previous, notes, reason)
+                return True
             markers = DISPATCH_KEYS & notes.keys()
             # Store.pause lets a caller use any reason and any notes, and nothing records who paused the task.
             # Dispatch uses only the reasons in BLOCKS and always writes all three markers. So a pause for another
@@ -163,16 +173,39 @@ def read_quota(seen: dict[str, object]) -> Quota:
 
 
 def check_real_dispatch(task: Task, event: Event, details: dict[str, object]) -> None:
-    """A real run needs the owner's permission, and either available quota or an accepted unknown one."""
-    quota, authorized = read_quota(details["quota"]), details["authorized_at"]
-    require(utc_text(datetime.fromisoformat(authorized)) == authorized
-            and max(utc_text(quota.observed_at), authorized) <= event.at,
+    """A real run needs a fresh ticket, and either a fresh available quota or an accepted unknown one."""
+    quota, ticket_at, at = read_quota(details["quota"]), details["ticket_at"], datetime.fromisoformat(event.at)
+    require(utc_text(datetime.fromisoformat(ticket_at)) == ticket_at
+            and timedelta(0) <= at - datetime.fromisoformat(ticket_at) <= TICKET_LIFETIME + WRITING_TIME
+            and timedelta(0) <= at - quota.observed_at <= MAX_QUOTA_AGE + WRITING_TIME,
             f"wrong times in the real dispatch: event {event.id} of task {task.id}")
-    expected = {"agent": task.role.value, "emulated": False, "quota": quota.as_dict(),
-                "quota_override": quota.availability is Availability.UNKNOWN, "authorized_at": authorized}
-    require(json.dumps(details, sort_keys=True) == json.dumps(expected, sort_keys=True)
+    require(same(details, {"agent": task.role.value, "emulated": False, "quota": quota.as_dict(),
+                           "quota_override": quota.availability is Availability.UNKNOWN, "ticket_at": ticket_at})
             and quota.availability in (Availability.AVAILABLE, Availability.UNKNOWN),
             f"the recorded real dispatch of task {task.id} contradicts its outcome")
+
+
+def check_real_pause(task: Task, event: Event, previous: Event, notes: dict[str, object], reason: PauseReason) -> None:
+    """What RealDispatcher writes when a real run ends without an answer. It must belong to the run before it."""
+    where = f"the pause after a real run: event {event.id} of task {task.id}"
+    if reason is PauseReason.INTERRUPTED:
+        expected = {"real_run": previous.id, "cause": notes["cause"], "exit_code": notes["exit_code"]}
+        require(type(notes["cause"]) is str and notes["cause"].strip() != ""
+                and (notes["exit_code"] is None or type(notes["exit_code"]) is int), f"wrong fields in {where}")
+    else:
+        quota = read_quota(notes["observation"])
+        expected = {"real_run": previous.id, "exhausted_agent": task.role.value, "limit_type": notes["limit_type"],
+                    "account_record": notes["account_record"], "observation": quota.as_dict()}
+        require(quota.availability is EXHAUSTED_REASONS.get(reason)
+                and previous.at <= utc_text(quota.observed_at) <= event.at
+                and type(notes["limit_type"]) is str and notes["limit_type"].strip() != ""
+                and type(notes["account_record"]) is bool, f"wrong fields in {where}")
+    require(same(notes, expected), f"contradictory fields in {where}")
+
+
+def same(first: object, second: object) -> bool:
+    """Equal as JSON. Python alone treats 0, 0.0 and False as equal."""
+    return json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
 
 
 def check_dispatch(task: Task, event: Event, details: dict[str, object], block: PauseReason | None) -> None:

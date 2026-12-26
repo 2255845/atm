@@ -1,6 +1,6 @@
 # ATM prototype, Steps 1 to 3
 
-A small educational core: tasks, a SQLite history and **emulated** Claude and Codex agents. It is outside the v0.3.10 implementation stages and does not implement, validate or authorize any of them. Step 2 adds a local window over the same core. Step 3 adds adapters for the real Claude Code and Codex CLIs, but **real launches are disabled and none has been made**. No step connects to real quotas or projects.
+A small educational core: tasks, a SQLite history and **emulated** Claude and Codex agents. It is outside the v0.3.10 implementation stages and does not implement, validate or authorize any of them. Step 2 adds a local window over the same core. Step 3 adds adapters for the real Claude Code and Codex CLIs, but **real launches are unavailable and none has been made**. No step connects to real quotas or projects.
 
 Needs Python 3.11 or later, no packages. The window also needs Tkinter, which the standard Windows installer includes. Tested on 3.14.11 and 3.15.3 on Windows.
 
@@ -77,28 +77,32 @@ The whole event history is checked against the rules below and against each task
 - Work never moves to the other agent.
 - A run cut off by a crash stays `running`. The caller must pause or cancel it; nothing resumes by itself.
 
-## Real CLI adapters (disabled)
+## Real CLI adapters (unavailable)
 
-`RealDispatcher` in `atm_proto/real.py` can run one task through a real CLI on Windows. It is off by default, and neither the window nor the demo can turn it on. Emulated dispatch is unchanged and never reaches it.
+`atm_proto/real.py` contains the checks for running one task through a real CLI on Windows. **It cannot be used**: the prototype has no trusted way to confirm that the owner decided on a launch, because any Python code can call it. There is no setting, button or argument that turns it on. Only the tests replace the internal constant, to run fake programs. Emulated dispatch is unchanged and never reaches this code.
 
-A launch is blocked unless all of this is true:
+If launches ever became available, all of this would still be required:
 
-- Real execution is enabled in code by the caller.
 - The task is queued, and the CLI of its own agent is installed as a program file. The other agent is never used instead.
-- The CLI can be kept inside the sandbox. **Codex is always blocked for now**, because its read-only mode is not documented to limit which files it can read.
-- The owner has authorized this one launch of this task. The permission lasts two minutes, any attempt uses it up, and it is never stored.
-- Quota is `available` and observed within five minutes, or the owner has accepted unknown quota for this launch. Exhausted and suspected states cannot be overridden and survive a restart.
-- No other real run is active on this computer under this Windows account.
+- **Codex is always blocked**, whatever adapter is used, because its read-only mode is not documented to limit which files it can read.
+- There is an unused ticket for this one launch of this task. It lasts two minutes, any attempt uses it up first, and it is never stored. **A ticket is not proof of the owner's approval.**
+- Quota is `available` and observed within five minutes, or unknown quota was accepted for this launch. An observation counts for one launch.
+- No other real run is active on this computer, whatever database or folder it uses.
 - The working folder is a new empty folder that ATM made in `atm-synthetic-sandbox` in the temporary folder, not a link and not inside a Git repository.
+- The task, the ticket, the program file and the folder are checked again immediately before the program may run.
 
-What happens in a run:
+**An exhausted limit stays blocked.** It is kept in the task history and, for all databases of the account, in `exhausted-<agent>.json` in the sandbox folder. No later run, observation or passed reset time ends it, because nothing here can reliably show that it is over. If the temporary folder is emptied, only the database that recorded the limit still blocks.
 
-- Claude Code is started with no tools, so it can only answer with text. **The working folder alone is not a security boundary**: a program running under your account can open your files.
+What would happen in a run:
+
+- Claude Code is asked to use no tools, so it should only answer with text. No real run has confirmed this.
+- **None of these checks is a security boundary.** A program running under your account can open your files. Folder checks, a short environment and a job object do not prevent that.
 - The program gets a short list of environment variables, without API keys. It finds its own sign-in through your profile folders; ATM does not read it.
-- It runs in a Windows job object. A timeout, too much output, cancelling the task or a crash of ATM ends it and everything it started.
-- Only a complete, consistent answer completes or fails the task. Every other ending pauses it as `INTERRUPTED`. After a crash of ATM the task stays `running` until the owner calls `recover` or cancels it. Nothing is repeated by itself.
-- Error output is discarded. Answers are shortened, and text that looks like a secret or an e-mail address is removed. Patterns cannot catch every secret.
-- The history marks the run with `"emulated": false` and records whether unknown quota was accepted. Older versions of the window refuse such a file.
+- A timeout, more than 1,000,000 bytes of output and error output together, cancelling the task or a crash of ATM ends the program and everything it started.
+- A reported limit always wins, even next to a successful answer. Otherwise only a complete, consistent answer completes or fails the task. Every other ending pauses it as `INTERRUPTED`.
+- A cancelled task stays cancelled. After a crash of ATM the task stays `running` until someone calls `recover` or cancels it. Nothing is repeated by itself.
+- Error output is counted and discarded. Answers are shortened, and text that looks like a secret or an e-mail address is removed. Patterns cannot catch every secret.
+- The history marks the run with `"emulated": false`. When a database is opened, the start and the pause of a real run are checked against each other. After a real run, a manual pause note cannot use the names that ATM uses there, such as `real_run`, `cause` or `observation`.
 
 ## Limitations
 
@@ -120,4 +124,4 @@ Decided by the owner after Step 1 was written:
 - An approval cannot be reused. It does not authorize fallback or another agent.
 - There is no automatic launch and no automatic fallback.
 
-Emulated dispatch has no approval mechanism, so unknown quota always blocks there. Step 3 implements this policy for real launches, but does not authorize any. The first real launch needs a separate decision of the owner after an independent review.
+Emulated dispatch has no approval mechanism, so unknown quota always blocks there. Step 3 prepares this policy for real launches, but cannot confirm an owner's approval and therefore allows none. That needs a trusted approval step, stronger isolation, an independent review and a separate decision of the owner.

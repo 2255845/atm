@@ -43,11 +43,26 @@ class Outcome:
     limit_type: str = "not reported"
 
 
+def parse(output: bytes) -> tuple[list[dict], bool]:
+    """The readable events, and whether every line was one. A damaged line must not hide a reported limit."""
+    events, complete = [], True
+    for line in output.splitlines():
+        if line.strip():
+            try:
+                event = json.loads(line.decode("utf-8"))
+            except (ValueError, RecursionError):
+                event = None
+            if isinstance(event, dict) and isinstance(event.get("type"), str):
+                events.append(event)
+            else:
+                complete = False
+    return events, complete
+
+
 class Adapter:
     role: Role
     name: str
     program: str
-    unconfined: str = ""  # why this CLI cannot be kept inside the sandbox; any text blocks every launch
 
     def find(self) -> Path | None:
         """The installed program, without starting it. A script would need a shell, so only a program file counts."""
@@ -62,74 +77,101 @@ class Adapter:
         """Sent through standard input, so it is neither parsed as an option nor visible in the process list."""
         return f"{task.title}\n\n{task.description}\n".encode("utf-8", "replace")
 
-    def interpret(self, exit_code: int, output: bytes) -> Outcome:
-        """Only a complete and consistent answer counts as a success or a failure."""
+    def interpret(self, exit_code: int | None, output: bytes) -> Outcome:
+        """A reported limit always wins. Otherwise only a complete and consistent answer is a success or a failure."""
+        events, complete = parse(output)
+        limit = self.limit(events)
+        if limit:
+            return limit
         try:
-            events = [json.loads(line) for line in output.decode("utf-8").splitlines() if line.strip()]
-            if not all(isinstance(event, dict) for event in events):
-                raise ValueError("not an object")
-            return self.read(exit_code, events)
-        except (ValueError, TypeError, AttributeError, LookupError, RecursionError):
+            return self.read(exit_code, events) if complete else Outcome(Kind.AMBIGUOUS, "malformed output")
+        except (ValueError, TypeError, AttributeError, LookupError):
             return Outcome(Kind.AMBIGUOUS, "malformed output")
 
-    def read(self, exit_code: int, events: list[dict]) -> Outcome:
+    def limit(self, events: list[dict]) -> Outcome | None:
+        """Evidence of an exhausted limit anywhere in the output, even if the rest is damaged or incomplete."""
         raise NotImplementedError
 
-    @staticmethod
-    def failure(text: str) -> Outcome:
-        """Wording is not proof of an exhausted limit, but it is enough to stop."""
-        return Outcome(Kind.SUSPECTED_EXHAUSTED if LIMIT_WORDS.search(text) else Kind.FAILURE, text)
+    def read(self, exit_code: int | None, events: list[dict]) -> Outcome:
+        raise NotImplementedError
+
+
+def suspected(events: list[dict]) -> Outcome | None:
+    """Wording is not proof of an exhausted limit, but it is enough to stop."""
+    for event in events:
+        text = json.dumps(event, ensure_ascii=False)
+        if LIMIT_WORDS.search(text) or event.get("api_error_status") == 429:
+            return Outcome(Kind.SUSPECTED_EXHAUSTED, text)
+    return None
 
 
 class ClaudeCode(Adapter):
     role, name, program = Role.CLAUDE, "Claude Code", "claude"
 
     def arguments(self, sandbox: Path) -> list[str]:
-        """No tools at all: the agent can only answer with text, so it has no way to reach files."""
+        """Asks for no tools at all, so that the agent can only answer with text. No real run has confirmed it."""
         return ["--print", "--output-format", "stream-json", "--verbose", "--safe-mode", "--tools", "",
                 "--disallowedTools", "mcp__*", "--strict-mcp-config", "--disable-slash-commands",
                 "--permission-mode", "dontAsk", "--no-session-persistence", "--no-chrome"]
 
-    def read(self, exit_code: int, events: list[dict]) -> Outcome:
-        limits = [event["rate_limit_info"] for event in events if event.get("type") == "rate_limit_event"]
-        rejected = [limit for limit in limits if limit["status"] == "rejected"]
-        results = [event for event in events if event.get("type") == "result"]
-        if len(results) == 1 and results[0]["subtype"] == "success" and results[0]["is_error"] is False:
-            text = results[0]["result"]
-            if exit_code == 0 and isinstance(text, str) and text.strip():
-                return Outcome(Kind.SUCCESS, text)
-            return Outcome(Kind.AMBIGUOUS, "the answer and the exit code disagree, or the answer is empty")
-        if rejected:  # its reset time is not used, because the documentation does not give the unit
-            return Outcome(Kind.CONFIRMED_EXHAUSTED, "the CLI reported a rejected rate limit",
-                           str(rejected[-1].get("rateLimitType") or "not reported"))
-        if len(results) != 1:
+    def limit(self, events: list[dict]) -> Outcome | None:
+        for event in events:
+            info = event.get("rate_limit_info")
+            if event["type"] == "rate_limit_event" and isinstance(info, dict) and info.get("status") == "rejected":
+                # Its reset time is not used, because the documentation does not give the unit
+                kind = info.get("rateLimitType")
+                return Outcome(Kind.CONFIRMED_EXHAUSTED, "the CLI reported a rejected rate limit",
+                               kind if isinstance(kind, str) and kind.strip() else "not reported")
+        return suspected([event for event in events if event["type"] == "error" or event["type"] == "result"
+                          and event.get("is_error") is not False])
+
+    def read(self, exit_code: int | None, events: list[dict]) -> Outcome:
+        kinds = [event["type"] for event in events]
+        for event in events:
+            if event["type"] == "rate_limit_event" and event["rate_limit_info"]["status"] not in (
+                    "allowed", "allowed_warning"):
+                raise ValueError("unknown limit status")
+        if kinds.count("result") != 1 or "error" in kinds:
             return Outcome(Kind.AMBIGUOUS, "no single final result")
-        text = str(results[0].get("result") or results[0].get("errors") or results[0]["subtype"])
-        if results[0].get("api_error_status") == 429:
-            return Outcome(Kind.SUSPECTED_EXHAUSTED, text)
-        return self.failure(text)
+        position = kinds.index("result")
+        if not set(kinds[position + 1:]) <= {"system", "rate_limit_event"}:
+            return Outcome(Kind.AMBIGUOUS, "more output after the final result")
+        result = events[position]
+        failed, subtype = result["is_error"], result["subtype"]
+        if type(failed) is not bool or type(subtype) is not str or type(exit_code) is not int:
+            raise TypeError("wrong field type")
+        if failed != (exit_code != 0) or not failed and (
+                subtype != "success" or result.get("api_error_status") is not None
+                or result.get("terminal_reason") not in (None, "completed")):
+            return Outcome(Kind.AMBIGUOUS, "the final result contradicts itself or the exit code")
+        text = result["result"] if subtype == "success" else "; ".join(result["errors"]) or subtype
+        if type(text) is not str or not text.strip():
+            return Outcome(Kind.AMBIGUOUS, "the final result is empty")
+        return Outcome(Kind.FAILURE if failed else Kind.SUCCESS, text)
 
 
 class CodexCli(Adapter):
     role, name, program = Role.CODEX, "Codex CLI", "codex"
-    unconfined = "its read-only mode is not documented to keep file reads inside the sandbox folder"
 
     def arguments(self, sandbox: Path) -> list[str]:
         return ["exec", "--json", "--sandbox", "read-only", "--cd", str(sandbox), "--skip-git-repo-check",
                 "--ephemeral", "--ignore-user-config", "--ignore-rules", "--web-search", "disabled",
                 "--no-subagents", "--color", "never", "-"]
 
-    def read(self, exit_code: int, events: list[dict]) -> Outcome:
-        kinds = [event.get("type") for event in events]
-        problems = [event for event in events if event.get("type") in ("turn.failed", "error")]
-        if problems:  # the fields of these events are not documented, so they are kept as they are
-            outcome = self.failure(json.dumps(problems[-1], ensure_ascii=False))
-            if outcome.kind is Kind.FAILURE and ("turn.failed" not in kinds or "turn.completed" in kinds):
-                return Outcome(Kind.AMBIGUOUS, "an error was reported, but not how the run ended")
-            return outcome
+    def limit(self, events: list[dict]) -> Outcome | None:
+        return suspected([event for event in events if event["type"] in ("turn.failed", "error")])
+
+    def read(self, exit_code: int | None, events: list[dict]) -> Outcome:
+        """One turn that ends the output, with exactly one answer before it."""
+        kinds = [event["type"] for event in events]
+        endings = [kind for kind in kinds if kind in ("turn.completed", "turn.failed")]
+        if len(endings) != 1 or kinds[-1] != endings[0] or type(exit_code) is not int:
+            return Outcome(Kind.AMBIGUOUS, "no single final turn")
+        if endings[0] == "turn.failed":  # its fields are not documented, so it is kept as it is
+            return (Outcome(Kind.FAILURE, json.dumps(events[-1], ensure_ascii=False)) if exit_code
+                    else Outcome(Kind.AMBIGUOUS, "a failed turn contradicts the exit code"))
         answers = [event["item"]["text"] for event in events
-                   if event.get("type") == "item.completed" and event["item"].get("type") == "agent_message"]
-        if (exit_code == 0 and kinds.count("turn.completed") == 1 and answers and isinstance(answers[-1], str)
-                and answers[-1].strip()):
-            return Outcome(Kind.SUCCESS, answers[-1])
-        return Outcome(Kind.AMBIGUOUS, "no single completed turn with an answer")
+                   if event["type"] == "item.completed" and event["item"]["type"] == "agent_message"]
+        if exit_code or "error" in kinds or len(answers) != 1 or type(answers[0]) is not str or not answers[0].strip():
+            return Outcome(Kind.AMBIGUOUS, "no single answer, or it contradicts the exit code")
+        return Outcome(Kind.SUCCESS, answers[0])
