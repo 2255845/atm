@@ -1,8 +1,8 @@
-# ATM prototype, Step 1
+# ATM prototype, Steps 1 and 2
 
-A small educational core: tasks, a SQLite history and **emulated** Claude and Codex agents. It is outside the v0.3.10 implementation stages and does not implement, validate or authorize any of them. It has no GUI and no connection to real agents, quotas or projects.
+A small educational core: tasks, a SQLite history and **emulated** Claude and Codex agents. It is outside the v0.3.10 implementation stages and does not implement, validate or authorize any of them. Step 2 adds a local window over the same core. Neither step connects to real agents, quotas or projects.
 
-Needs Python 3.11 or later, no packages. Tested on 3.14.11 and 3.15.3 on Windows.
+Needs Python 3.11 or later, no packages. The window also needs Tkinter, which the standard Windows installer includes. Tested on 3.14.11 and 3.15.3 on Windows.
 
 ## Run
 
@@ -14,6 +14,26 @@ python -B -m atm_proto <new database file in an existing folder>
 ```
 
 The demo completes one task and shows a second one blocked because no quota data was supplied.
+
+## Window
+
+From the `prototype` folder in PowerShell, with a clearly synthetic database in the existing temporary folder:
+
+```powershell
+python -B -m atm_proto.gui "$env:TEMP\atm-synthetic-demo.db"
+```
+
+If that file does not exist, it is created. Without a path, the window opens no database until you choose **Open database** or **New database**. A file that is not an ATM prototype database is refused, and an existing file is never replaced.
+
+1. Create a task and assign it to the Claude or Codex emulator. Creating a task does not dispatch it.
+2. Record a **simulated** quota observation for that emulator.
+3. Select the task and dispatch it. Its status, pause reason and history are shown on the right.
+
+- If dispatch is blocked, the task is paused. Record a new observation, requeue the task and dispatch it again; none of these steps happens by itself.
+- Simulated quota is lost when the window closes or another database is opened. Both emulators are then unknown, which blocks dispatch.
+- A reset time is optional, needs a UTC offset and counts as reliable only if you tick the box. Reaching it does not allow dispatch.
+- The list and the countdown change only after an action or **Refresh**.
+- The emulators always succeed here, and there is no manual pause. A task left `running` by a crash can only be cancelled in the window.
 
 ## Rules
 
@@ -66,4 +86,4 @@ Decided by the owner after Step 1 was written:
 - An approval cannot be reused. It does not authorize fallback or another agent.
 - There is no automatic launch and no automatic fallback.
 
-Step 1 has emulators only and no approval mechanism, so unknown quota always blocks here. This policy does not authorize connecting real CLI agents or starting Step 2.
+The prototype has emulators only and no approval mechanism, so unknown quota always blocks here. This policy does not authorize connecting real CLI agents. The owner ordered Step 2 separately, for the window only.
