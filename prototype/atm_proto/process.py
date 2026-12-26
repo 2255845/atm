@@ -13,7 +13,7 @@ from contextlib import AbstractContextManager, contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import Event, Lock, RLock, Thread
 from typing import BinaryIO
 
 # ATM has no trusted way to confirm that the owner decided on a launch: any Python code can call this module. So no
@@ -25,6 +25,9 @@ CREATE_SUSPENDED = 0x4
 KILL_ON_JOB_CLOSE = 0x2000
 EXTENDED_LIMIT_INFORMATION = 9
 ERROR_ALREADY_EXISTS = 183
+WAIT_OBJECT_0, WAIT_ABANDONED = 0, 0x80
+GUARD_SECONDS = 10
+_guard = RLock()
 
 
 class LaunchBlocked(Exception):
@@ -75,6 +78,38 @@ def only_run() -> Iterator[None]:
     finally:
         if handle:
             close_handle(handle)
+
+
+@contextmanager
+def account_guard() -> Iterator[None]:
+    """Held while a new block is published, and from the last quota check until the program may run.
+
+    So one of them always sees the other. It covers all threads and, on Windows, all processes that use this module.
+    Take it before a database transaction, never inside one. Raises OSError if it cannot be taken.
+    """
+    if not _guard.acquire(timeout=GUARD_SECONDS):
+        raise TimeoutError("the account guard is busy")
+    try:
+        if sys.platform != "win32":  # no launch is possible there
+            yield
+            return
+        handle = windows_function("kernel32", "CreateMutexW", wintypes.HANDLE, wintypes.LPVOID, wintypes.BOOL,
+                                  wintypes.LPCWSTR)(None, False, f"{RUN_NAME}-account")
+        if not handle:
+            raise OSError("the account guard could not be created")
+        try:
+            # Abandoned means that its owner crashed. The records are read again afterwards, so that is no problem.
+            if windows_function("kernel32", "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)(
+                    handle, GUARD_SECONDS * 1000) not in (WAIT_OBJECT_0, WAIT_ABANDONED):
+                raise TimeoutError("the account guard is busy")
+            try:
+                yield
+            finally:
+                windows_function("kernel32", "ReleaseMutex", wintypes.BOOL, wintypes.HANDLE)(handle)
+        finally:
+            close_handle(handle)
+    finally:
+        _guard.release()
 
 
 class Job:
@@ -150,8 +185,10 @@ class Streams:
     def _feed(self, prompt: bytes) -> None:
         try:
             with self.process.stdin as pipe:
-                pipe.write(prompt)
+                complete = pipe.write(prompt) == len(prompt)
         except OSError:
+            complete = False
+        if not complete:
             self.problem = self.problem or "the program did not take the whole prompt"
 
     def _collect(self, pipe: BinaryIO, keep: bool) -> None:
@@ -222,10 +259,13 @@ def run_process(command: list[str], folder: Path, environment: dict[str, str], p
                 stopped = "timeout"
             elif streams.full.is_set():
                 stopped = "too much output"
-            elif not wanted():
-                stopped = "cancelled"
             else:
-                time.sleep(0.05)
+                try:
+                    stopped = "" if wanted() else "cancelled"
+                except Exception as error:  # the output so far is kept, because it may report a limit
+                    stopped = f"the task could not be checked: {type(error).__name__}"
+                if not stopped:
+                    time.sleep(0.05)
     finally:
         problem = end(job, process, streams)
     return Finished(process.returncode, bytes(streams.output), stopped or problem)

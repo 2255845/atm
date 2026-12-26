@@ -1,6 +1,7 @@
 """Real-launch code with fake programs only: the Python interpreter plays the CLI. No real CLI is ever started."""
 import contextlib
 import gc
+import io
 import json
 import os
 import sqlite3
@@ -14,6 +15,7 @@ import uuid
 import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from atm_proto import adapters, process, real
@@ -60,6 +62,29 @@ class FakeClaude(Fake, ClaudeCode):
 class FakeCodex(Fake, CodexCli):
     code = printing({"type": "item.completed", "item": {"type": "agent_message", "text": "reviewed"}},
                     {"type": "turn.completed"})
+
+
+class ShortPipe:
+    """Takes only the first byte, without an error."""
+
+    def __init__(self, pipe) -> None:
+        self.pipe = pipe
+
+    def write(self, data: bytes) -> int:
+        return self.pipe.write(data[:1])
+
+    def close(self) -> None:
+        self.pipe.close()
+
+    @property
+    def closed(self) -> bool:
+        return self.pipe.closed
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error) -> None:
+        self.close()
 
 
 @unittest.skipUnless(sys.platform == "win32", "real launches are supported on Windows only")
@@ -393,6 +418,47 @@ class SandboxTest(RealCase):
         self.assertIs(task.pause_reason, PauseReason.INTERRUPTED)
         self.assertIn("could not be removed", self.details(task)["cause"])
 
+    def test_folder_that_cannot_be_identified_is_left_in_place(self):
+        task = self.new_task()
+        with mock.patch.object(real, "identity", side_effect=[(1,), PermissionError("private-value")]), \
+                self.assertRaisesRegex(UnsafeSandbox, "left in place: PermissionError") as caught:
+            self.start(self.dispatcher(), task)
+        self.assertEqual(len(self.folders()), 1)
+        self.assertIn(self.folders()[0], str(caught.exception))
+        self.assertNotIn("private-value", str(caught.exception))
+        self.assertIs(self.store.get_task(task).status, Status.QUEUED)
+        self.assertEqual(list(self.root.glob("exhausted-*")), [])
+        self.assertIs(self.start(self.dispatcher(), task).status, Status.COMPLETED)
+
+    def test_folder_that_was_replaced_is_never_removed(self):
+        """Right after it was identified, and between the check and the start event."""
+        identity = real.identity
+
+        def replace(folder: Path) -> None:
+            folder.rename(folder.with_name(f"moved-{folder.name}"))
+            folder.mkdir()
+            (folder / "keep").touch()
+
+        def replacing(path: Path):
+            seen = identity(path)
+            if path.parent == self.root and not list(self.root.glob("moved-*")):
+                replace(path)
+            return seen
+
+        with mock.patch.object(real, "identity", replacing), self.assertRaises(UnsafeSandbox) as caught:
+            self.start(self.dispatcher(), self.new_task())
+        self.assertEqual(caught.exception.__notes__, ["cleanup: the sandbox folder was replaced"])
+
+        def prompt(fake, task):
+            replace(next(path for path in self.root.iterdir() if not list(path.glob("keep"))
+                         and not path.name.startswith("moved-")))
+            raise RuntimeError("prompt")
+
+        with mock.patch.object(FakeClaude, "prompt", prompt), self.assertRaisesRegex(RuntimeError, "prompt") as caught:
+            self.start(self.dispatcher(), self.new_task())
+        self.assertEqual(caught.exception.__notes__, ["cleanup: the sandbox folder was replaced"])
+        self.assertEqual(len(list(self.root.glob("*/keep"))), 2)
+
     def test_folder_is_removed_if_the_start_cannot_be_recorded(self):
         for name, target, error in (("journal", self.store, sqlite3.OperationalError("disk full")),
                                     ("prompt", FakeClaude, RuntimeError("prompt"))):
@@ -526,6 +592,27 @@ class RunTest(RealCase):
                 self.assertEqual((task.status, task.pause_reason), (Status.PAUSED, PauseReason.INTERRUPTED))
                 self.assertIn(cause, self.details(task)["cause"])
 
+    def test_contradictory_output_is_never_completed(self):
+        """The cases of R65-01, from the program to the journal and the next launch."""
+        answer, allowed = lines(ANSWER), lines(ALLOWED)
+        both = b'{"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "status": "allowed"}}'
+        cases = {"rejected and allowed": (both + b"\n" + answer, PauseReason.SUSPECTED_EXHAUSTED),
+                 "allowed and rejected": (answer + b"\n" + both.replace(b"rejected", b"x").replace(
+                     b"allowed", b"rejected"), PauseReason.SUSPECTED_EXHAUSTED),
+                 "two error flags": (answer.replace(b'"is_error": false', b'"is_error": true, "is_error": false'),
+                                     PauseReason.INTERRUPTED),
+                 "errors in a success": (lines({**ANSWER, "errors": ["broken"]}), PauseReason.INTERRUPTED),
+                 "Boolean reset time": (allowed.replace(b'"allowed"', b'"allowed", "resetsAt": true') + b"\n" + answer,
+                                        PauseReason.INTERRUPTED)}
+        for name, (output, reason) in cases.items():
+            with self.subTest(case=name):
+                self.new_database()
+                self.forget_account()
+                task = self.launch(f"import sys; sys.stdout.buffer.write({output!r})")
+                self.assertEqual((task.status, task.pause_reason), (Status.PAUSED, reason))
+                if reason is PauseReason.SUSPECTED_EXHAUSTED:
+                    self.assert_exhausted()
+
     def test_reported_error_fails_the_task(self):
         task = self.launch(printing(ERROR, code=1))
         self.assertEqual((task.status, task.error), (Status.FAILED, "Something broke"))
@@ -573,6 +660,17 @@ class RunTest(RealCase):
                 result = self.start(self.dispatcher(FakeClaude(code)), task)
                 self.assertIs(result.status, status)
         self.assertEqual(self.details(result)["cause"], "the program did not take the whole prompt")
+
+    def test_short_prompt_write_is_never_a_success(self):
+        class Short(process.Streams):
+            def start(self, prompt):
+                self.process.stdin = ShortPipe(self.process.stdin)
+                super().start(prompt)
+
+        with self.started_programs(), mock.patch.object(process, "Streams", Short):
+            task = self.launch("import sys; sys.stdin.read();" + Fake.code)
+        self.assertIs(task.pause_reason, PauseReason.INTERRUPTED)
+        self.assertEqual(self.details(task)["cause"], "the program did not take the whole prompt")
 
     def test_failed_reader_is_never_a_success(self):
         class Broken(process.Streams):
@@ -770,7 +868,9 @@ class RunTest(RealCase):
         self.forget_account()
         for code in ("pass", printing(ERROR, code=1), Fake.code):  # could only happen through a gap elsewhere
             with mock.patch.object(RealDispatcher, "_from_history", return_value=None):
-                self.launch(code)
+                self.start(self.dispatcher(FakeClaude(code)), self.new_task())
+            with self.assertRaisesRegex(ValueError, "started after the exhausted limit"):
+                self.check_file()  # such a history is refused, whatever that run ended with
             self.assertIs(self.dispatcher().quota(Role.CLAUDE).availability, Availability.CONFIRMED_EXHAUSTED)
         self.store.requeue(limited)
         self.store.cancel(limited)
@@ -786,6 +886,206 @@ class RunTest(RealCase):
         self.assertIs(self.details(task)["account_record"], False)
         self.reopen()
         self.assert_exhausted_here()
+
+    def test_new_block_before_the_start_stops_the_launch(self):
+        """Recorded after the first check, by this dispatcher or by one for another database. The program never runs."""
+        marker = self.path.with_name("ran")
+        code = f"open({str(marker)!r}, 'w').close();" + Fake.code
+        for owner, method in ((process, "Job"), (process.Job, "adopt"), (process.Streams, "start")):
+            for availability in (Availability.CONFIRMED_EXHAUSTED, Availability.SUSPECTED_EXHAUSTED):
+                for elsewhere in (False, True):
+                    with self.subTest(step=method, state=availability.value, elsewhere=elsewhere):
+                        self.new_database()
+                        self.forget_account()
+                        dispatcher, original = self.dispatcher(FakeClaude(code)), getattr(owner, method)
+                        other = Store(self.path.with_name(f"{uuid.uuid4()}.db"))
+                        self.addCleanup(other.close)
+                        dispatcher.record_quota(Role.CLAUDE, Quota(Availability.AVAILABLE, datetime.now(timezone.utc),
+                                                                   "test"))
+
+                        def recording(*arguments, **options):
+                            (RealDispatcher(other) if elsewhere else dispatcher).record_quota(
+                                Role.CLAUDE, Quota(availability, datetime.now(timezone.utc), "test"))
+                            return original(*arguments, **options)
+
+                        with self.started_programs(), mock.patch.object(owner, method, recording):
+                            task = self.start(dispatcher, self.new_task())
+                        self.assertIs(task.pause_reason, PauseReason.INTERRUPTED)
+                        self.assertIn(f"quota became {availability.value}", self.details(task)["cause"])
+                        self.assertFalse(marker.exists())
+                        self.check_file()
+                        self.assert_exhausted()
+
+    def test_new_block_waits_while_the_program_is_being_started(self):
+        dispatcher, resume, order, threads = self.dispatcher(), process.resume, [], []
+
+        def record() -> None:
+            dispatcher.record_quota(Role.CLAUDE, Quota(Availability.CONFIRMED_EXHAUSTED, datetime.now(timezone.utc),
+                                                       "test"))
+            order.append("recorded")
+
+        def resuming(program) -> None:
+            threads.append(threading.Thread(target=record))
+            threads[0].start()
+            threads[0].join(0.3)
+            order.append("started")
+            resume(program)
+
+        with mock.patch.object(process, "resume", resuming):
+            self.assertIs(self.start(dispatcher, self.new_task()).status, Status.COMPLETED)
+        threads[0].join()
+        self.assertEqual(order, ["started", "recorded"])
+        self.assert_exhausted()
+
+    def test_account_guard_covers_other_processes(self):
+        code = (f"from atm_proto import process; process.RUN_NAME = {process.RUN_NAME!r}; "
+                "process.GUARD_SECONDS = 0.2; process.account_guard().__enter__()")
+        for held in (True, False):
+            with self.subTest(held=held), process.account_guard() if held else contextlib.nullcontext():
+                other = subprocess.run([sys.executable, "-B", "-c", code], cwd=Path(real.__file__).parents[1],
+                                       capture_output=True, text=True)
+                self.assertEqual("the account guard is busy" in other.stderr, held)
+
+    def test_unavailable_guard_stops_the_launch_and_keeps_the_block(self):
+        busy = mock.patch.object(real, "account_guard", side_effect=TimeoutError)
+        original = real.run_process
+
+        def running(*arguments):
+            with busy:
+                return original(*arguments)
+
+        with self.started_programs() as programs, mock.patch.object(real, "run_process", side_effect=running):
+            task = self.launch()
+        self.assertEqual((programs, task.pause_reason), ([], PauseReason.INTERRUPTED))
+        dispatcher = self.dispatcher()
+        with busy, self.assertRaises(TimeoutError):  # neither record could be written, and the caller learns it
+            dispatcher.record_quota(Role.CLAUDE, Quota(Availability.CONFIRMED_EXHAUSTED, datetime.now(timezone.utc),
+                                                       "test"))
+        self.assertIs(dispatcher.quota(Role.CLAUDE).availability, Availability.CONFIRMED_EXHAUSTED)
+
+    def test_limit_survives_a_lost_task_and_an_unwritable_account_record(self):
+        """R65-03: rejected limit, the task changes while the answer is read, and the account file cannot be written."""
+        def cancel(store: Store, task: str) -> None:
+            store.cancel(task)
+
+        def pause(store: Store, task: str) -> None:
+            store.pause(task, PauseReason.OWNER)
+
+        def requeue(store: Store, task: str) -> None:
+            pause(store, task)
+            store.requeue(task)
+
+        denied = mock.patch.object(Path, "write_text", side_effect=PermissionError)
+        for change, status in ((cancel, Status.CANCELLED), (pause, Status.PAUSED), (requeue, Status.QUEUED)):
+            for writable in (False, True):
+                with self.subTest(change=change.__name__, writable=writable):
+                    self.new_database()
+                    self.forget_account()
+                    task, original = self.new_task(), FakeClaude.interpret
+
+                    def changing(*arguments):
+                        other = Store(self.path)
+                        try:
+                            change(other, task)
+                        finally:
+                            other.close()
+                        return original(*arguments)
+
+                    dispatcher = self.dispatcher(FakeClaude(printing(REJECTED, ANSWER)))
+                    with mock.patch.object(FakeClaude, "interpret", changing), \
+                            contextlib.nullcontext() if writable else denied:
+                        self.assertIs(self.start(dispatcher, task).status, status)
+                    self.assertEqual(self.path_of(task)[:2], ["queued", "running"])
+                    self.check_file()
+                    with self.assertRaisesRegex(LaunchBlocked, "exhausted"):
+                        self.start(dispatcher, self.new_task())
+                    path = self.path
+                    self.assert_exhausted()  # ends in a second database, blocked by the account record
+                    self.forget_account()
+                    self.store.close()
+                    self.path = path
+                    self.open()
+                    self.assert_exhausted_here()  # the first one is blocked by its own journal alone
+                    self.assertIs(self.store.get_task(task).status, status)
+                    kept = [each for each in self.store.tasks() if each.title.startswith("Exhausted limit")]
+                    self.assertEqual(len(kept), 1)
+                    self.assertIs(self.details(kept[0])["account_record"], writable)
+
+    def test_unwritable_account_record_blocks_a_second_database(self):
+        with mock.patch.object(Path, "write_text", side_effect=PermissionError):
+            self.launch(printing(REJECTED, code=1))
+        self.new_database()
+        self.assertIs(self.dispatcher().quota(Role.CLAUDE).availability, Availability.SUSPECTED_EXHAUSTED)
+        with self.assertRaisesRegex(LaunchBlocked, "suspected_exhausted"):
+            self.start(self.dispatcher(), self.new_task())
+
+    def test_no_launch_without_a_writable_account_record(self):
+        original, task = Path.open, self.new_task()
+
+        def refusing(path, mode="r", *arguments, **options):
+            if mode == "x":
+                raise PermissionError("private-value")
+            return original(path, mode, *arguments, **options)
+
+        with self.started_programs() as programs, mock.patch.object(Path, "open", refusing), \
+                self.assertRaisesRegex(LaunchBlocked, "account record cannot be written: PermissionError$"):
+            self.start(self.dispatcher(), task)
+        self.assertEqual((programs, list(self.root.iterdir())), ([], []))
+        self.assertIs(self.store.get_task(task).status, Status.QUEUED)
+
+    def test_changed_account_record_during_the_start_stops_the_launch(self):
+        for name, change, cause in (("missing", Path.unlink, "record of this run is missing"),
+                                    ("damaged", lambda path: path.write_bytes(b"{"), "became suspected_exhausted")):
+            with self.subTest(case=name):
+                self.forget_account()
+                original = process.Job
+
+                def changing():
+                    change(self.root / "exhausted-claude.json")
+                    return original()
+
+                with self.started_programs(), mock.patch.object(process, "Job", changing):
+                    self.assertIn(cause, self.details(self.launch())["cause"])
+        self.assertIs(self.dispatcher().quota(Role.CLAUDE).availability, Availability.SUSPECTED_EXHAUSTED)
+
+    def test_unrecorded_end_blocks_every_database(self):
+        """A crash of ATM, or a journal that cannot be written: the claim made before the start stays."""
+        for target, method, error in ((real, "run_process", KeyboardInterrupt),
+                                      (Store, "_finish", sqlite3.OperationalError)):
+            with self.subTest(step=method):
+                self.new_database()
+                self.forget_account()
+                dispatcher = self.dispatcher()
+                with mock.patch.object(target, method, side_effect=error), self.assertRaises(error):
+                    self.start(dispatcher, self.new_task())
+                self.assertIs(dispatcher.quota(Role.CLAUDE).availability, Availability.SUSPECTED_EXHAUSTED)
+                self.assert_exhausted()
+
+    def test_reported_block_that_cannot_be_written_is_kept_in_the_journal(self):
+        with mock.patch.object(Path, "write_text", side_effect=PermissionError):
+            self.dispatcher().record_quota(Role.CLAUDE, Quota(Availability.SUSPECTED_EXHAUSTED,
+                                                              datetime.now(timezone.utc), "test"))
+        self.reopen()
+        self.check_file()
+        with self.assertRaisesRegex(LaunchBlocked, "suspected_exhausted"):
+            self.start(self.dispatcher(), self.new_task())
+
+    def test_limit_is_kept_if_the_task_cannot_be_checked(self):
+        report = f"import sys, time; sys.stdout.buffer.write({lines(REJECTED)!r}); sys.stdout.flush(); time.sleep(60)"
+        original = real.run_process
+
+        def failing(*arguments):
+            started = time.monotonic()
+
+            def wanted() -> bool:
+                if time.monotonic() - started > 2:
+                    raise sqlite3.OperationalError("private-value")
+                return True
+
+            return original(*arguments[:-1], wanted)
+
+        with mock.patch.object(real, "run_process", side_effect=failing):
+            self.assertIs(self.launch(report).pause_reason, PauseReason.CONFIRMED_EXHAUSTED)
 
     def test_unreadable_exhaustion_records_block(self):
         self.root.mkdir()
@@ -849,7 +1149,191 @@ class CrashTest(unittest.TestCase):
             self.assertEqual(marker.stat().st_size, size)
 
 
+class JournalTest(StoreCase):
+    """Histories that no dispatcher could have written. They need no program, so they run on every system."""
+
+    def begin(self, role: Role = Role.CLAUDE, task: str | None = None, ago: float = 0, **changes) -> str:
+        task, now = task or self.new_task(role), datetime.now(timezone.utc)
+        self.store._start(task, {"agent": role.value, "emulated": False, "quota_override": True, "quota": Quota(
+            Availability.UNKNOWN, now, "test").as_dict(), "ticket_at": utc_text(now - timedelta(seconds=ago)),
+            **changes})
+        return task
+
+    def limit(self, task: str) -> None:
+        run = self.store.events(task)[-1].id
+        self.store.pause(task, PauseReason.CONFIRMED_EXHAUSTED, {
+            "real_run": run, "exhausted_agent": self.store.get_task(task).role.value, "limit_type": "x",
+            "account_record": True, "observation": Quota(Availability.CONFIRMED_EXHAUSTED, datetime.now(timezone.utc),
+                                                         "test").as_dict()})
+
+    def interrupt(self, task: str, exit_code: int | None = None) -> None:
+        self.store.pause(task, PauseReason.INTERRUPTED, {
+            "real_run": self.store.events(task)[-1].id, "cause": "test", "exit_code": exit_code})
+
+    def check(self, message: str = "") -> None:
+        """Open it as the window does. A refused file keeps its bytes and the current session."""
+        self.store.close()
+        before, controller = self.path.read_bytes(), Controller()
+        self.addCleanup(controller.close)
+        controller.open(self.path.with_name(f"{uuid.uuid4()}.db"), create=True)
+        session = controller.store
+        if message:
+            with self.assertRaisesRegex(ValueError, f"damaged or incomplete.*{message}"):
+                controller.open(self.path, create=False)
+            self.assertIs(controller.store, session)
+        else:
+            controller.open(self.path, create=False)
+        self.assertEqual(self.path.read_bytes(), before)
+        controller.close()
+        self.path = self.path.with_name(f"{uuid.uuid4()}.db")
+        self.open()
+
+    def test_real_codex_run_is_refused(self):
+        self.begin(Role.CODEX)
+        self.check("codex may not have a real run")
+
+    def test_real_run_after_an_exhausted_limit_is_refused(self):
+        def same_task(task: str) -> None:
+            self.store.requeue(task)
+            self.begin(task=task)
+
+        def other_task(task: str) -> None:
+            self.begin()
+
+        def after_an_end(task: str) -> None:
+            self.store.requeue(task)
+            self.store.cancel(task)
+            self.interrupt(self.begin())
+
+        for again in (same_task, other_task, after_an_end):
+            with self.subTest(again=again.__name__):
+                task = self.begin()
+                self.limit(task)
+                again(task)
+                self.check("started after the exhausted limit in event 3")
+        self.store.pause(self.new_task(), PauseReason.SUSPECTED_EXHAUSTED, {"exhausted_agent": "claude"})
+        self.begin()
+        self.check("started after the exhausted limit in event 2")
+
+    def test_histories_that_stay_valid(self):
+        early, task = self.begin(), self.begin()
+        self.limit(task)
+        self.interrupt(early)  # it began before the limit
+        self.store.requeue(task)
+        self.orchestrator().dispatch(task)  # an emulator, which the limit of a real CLI does not concern
+        self.check()
+        blocked = self.new_task()
+        self.orchestrator(availability=Availability.CONFIRMED_EXHAUSTED).dispatch(blocked)  # simulated
+        self.store.pause(self.new_task(), PauseReason.CONFIRMED_EXHAUSTED, {"note": "manual"})
+        self.interrupt(self.begin())
+        self.check()
+
+    def test_late_start_must_end_without_a_program(self):
+        now = datetime.now(timezone.utc)
+        stale = {"ago": 0, "quota_override": False, "quota": Quota(Availability.AVAILABLE, now - timedelta(
+            seconds=310), "test").as_dict()}
+        endings = {"completed": lambda task: self.store._finish(task, self.store.events(task)[-1].id,
+                                                                real.EmulatorResult(True, "done")),
+                   "failed": lambda task: self.store._finish(task, self.store.events(task)[-1].id,
+                                                             real.EmulatorResult(False, "broken")),
+                   "limit": self.limit, "exit code": lambda task: self.interrupt(task, 0), "none": lambda task: None}
+        allowed = {"interrupted": self.interrupt, "cancelled": lambda task: self.store.cancel(task),
+                   "manual pause": lambda task: self.store.pause(task, PauseReason.OWNER)}
+        for name, late in (("ticket", {"ago": 125}), ("quota", stale)):
+            for ending, end in {**endings, **allowed}.items():
+                with self.subTest(late=name, ending=ending):
+                    end(self.begin(**late))
+                    self.check("" if ending in allowed else "without a valid permission")
+        self.interrupt(self.begin(ago=200))
+        self.check("wrong times")
+
+
+class StreamsTest(unittest.TestCase):
+    def test_only_a_whole_prompt_counts(self):
+        class Pipe(io.BytesIO):
+            def __init__(self, count) -> None:
+                super().__init__()
+                self.count = count
+
+            def write(self, data):
+                super().write(data)
+                return self.count
+
+        for count in (0, 1, 5, 7, None, 6):
+            with self.subTest(count=count):
+                program = SimpleNamespace(stdin=Pipe(count), stdout=io.BytesIO(b"out"), stderr=io.BytesIO())
+                streams = process.Streams(program)
+                streams.start(b"prompt")
+                self.assertEqual(streams.finish(),
+                                 "" if count == 6 else "the program did not take the whole prompt")
+                self.assertTrue(program.stdin.closed and program.stdout.closed and program.stderr.closed)
+
+
 class AdapterTest(unittest.TestCase):
+    def test_contradictory_claude_output(self):
+        def limit(**info) -> dict[str, object]:
+            return {**ALLOWED, "rate_limit_info": {"status": "allowed", **info}}
+
+        full = {**ANSWER, "uuid": "u", "session_id": "s", "duration_ms": 10, "duration_api_ms": 9.5, "num_turns": 1,
+                "total_cost_usd": 0.01, "usage": {"input_tokens": 1}, "modelUsage": {}, "permission_denials": [],
+                "stop_reason": "end_turn", "terminal_reason": "completed", "api_error_status": None, "errors": []}
+        known = limit(resetsAt=1893456000, rateLimitType="five_hour", utilization=0.5, overageStatus="rejected",
+                      overageDisabledReason="org", isUsingOverage=False)
+        start = {"type": "system", "subtype": "init", "session_id": "s"}
+        self.assertIs(ClaudeCode().interpret(0, lines(start, known, full)).kind, Kind.SUCCESS)
+        bad_limits = (limit(resetsAt=True), limit(resetsAt="soon"), limit(resetsAt=-1), limit(rateLimitType=5),
+                      limit(utilization="low"), limit(isUsingOverage=1), limit(overageStatus="other"), limit(other=1),
+                      limit(isUsingOverage=True, overageStatus="rejected"), {**ALLOWED, "other": 1},
+                      {**start, "session_id": "t"}, {"type": "assistant", "error": "server_error"})
+        bad_results = tuple({**full, **change} for change in (
+            {"errors": ["broken"]}, {"errors": "broken"}, {"errors": [1]}, {"is_error": None}, {"is_error": "false"},
+            {"api_error_status": 500}, {"api_error_status": True}, {"terminal_reason": "aborted"},
+            {"terminal_reason": 5}, {"stop_reason": "max_tokens"}, {"stop_reason": 1}, {"subtype": "error_max_turns"},
+            {"subtype": None}, {"result": ["done"]}, {"num_turns": True}, {"duration_ms": "1"}, {"usage": []},
+            {"unexpected": 1}))
+        for events in (*((each, full) for each in bad_limits), *((start, each) for each in bad_results)):
+            with self.subTest(events=events):
+                self.assertIs(ClaudeCode().interpret(0, lines(*events)).kind, Kind.AMBIGUOUS)
+
+    def test_repeated_keys_and_numbers_that_are_not_json(self):
+        answer = lines(ANSWER).decode()
+        codex = lines({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}},
+                      {"type": "turn.completed"}).decode()
+        cases = [(ClaudeCode(), answer, change) for change in (
+            ('"is_error": false', '"is_error": true, "is_error": false'),
+            ('"is_error": false', '"is_error": false, "is_err\\u006fr": false'),
+            ('"type": "result"', '"type": "error", "type": "result"'),
+            ("}", ', "usage": {"a": {"b": 1, "b": 1}}}'), ("}", ', "duration_ms": NaN}'),
+            ("}", ', "duration_ms": 1e999}'), ("}", ', "usage": {"a": Infinity}}'))]
+        cases += [(CodexCli(), codex, change) for change in (
+            ('"text": "ok"', '"text": "no", "text": "ok"'), ('"type": "turn.completed"',
+                                                             '"type": "turn.failed", "type": "turn.completed"'))]
+        for adapter, output, (old, new) in cases:
+            with self.subTest(new=new):
+                self.assertIs(adapter.interpret(0, output.encode()).kind, Kind.SUCCESS)
+                self.assertIs(adapter.interpret(0, output.replace(old, new, 1).encode()).kind, Kind.AMBIGUOUS)
+
+    def test_limit_in_a_damaged_line_still_blocks(self):
+        rejected, answer = lines(REJECTED), lines(ANSWER)
+        twice = b'{"type": "error", "type": "error", "message": "You\'ve hit your usage limit"}'
+        suspected = (rejected[:-2], rejected.replace(b"{", b'{"x": 1, "x": 1, ', 1), twice, twice + b"}",
+                     lines({**ERROR, "api_error_status": 429})[:-1] + b', "uuid": "a", "uuid": "b"}')
+        for line in suspected:
+            for output in (line + b"\n" + answer, answer + b"\n" + line):
+                with self.subTest(output=output):
+                    self.assertIs(ClaudeCode().interpret(0, output).kind, Kind.SUSPECTED_EXHAUSTED)
+        self.assertIs(CodexCli().interpret(0, twice).kind, Kind.SUSPECTED_EXHAUSTED)
+        self.assertIs(ClaudeCode().interpret(0, suspected[0] + b"\n" + rejected).kind, Kind.CONFIRMED_EXHAUSTED)
+        for event, kind in (({**ANSWER, "errors": ["usage limit reached"]}, Kind.SUSPECTED_EXHAUSTED),
+                            ({**ANSWER, "api_error_status": 429}, Kind.SUSPECTED_EXHAUSTED),
+                            ({"type": "assistant", "error": "rate_limit"}, Kind.SUSPECTED_EXHAUSTED),
+                            ({**ANSWER, "result": "A rate limit is a quota."}, Kind.SUCCESS),
+                            ({**ANSWER, "result": "A quota.", "errors": ["x"]}, Kind.AMBIGUOUS)):
+            with self.subTest(event=event):
+                self.assertIs(ClaudeCode().interpret(0, lines(event)).kind, kind)
+        quoted = lines({"type": "assistant", "text": rejected.decode()})  # talking about a limit is not a report
+        self.assertIs(ClaudeCode().interpret(0, quoted[:-1]).kind, Kind.AMBIGUOUS)
+
     def test_only_a_program_file_with_a_full_path_is_found(self):
         full = r"C:\x\claude.exe"
         for found, expected in ((None, None), ("claude.exe", None), (r".\claude.exe", None),

@@ -22,20 +22,19 @@ from . import process
 from .adapters import Adapter, ClaudeCode, CodexCli, Kind, Outcome, clean, parse
 from .models import (Availability, EmulatorResult, InvalidTransition, PauseReason, Quota, Role, Status, Task,
                      UnorderedQuota, utc_text)
-from .process import Finished, LaunchBlocked, NotStarted, only_run, run_process
+from .process import Finished, LaunchBlocked, NotStarted, account_guard, only_run, run_process
 from .store import Store
-from .validation import MAX_QUOTA_AGE, TICKET_LIFETIME, read_quota
+from .validation import MAX_QUOTA_AGE, TICKET_LIFETIME, UNCONFINED, read_quota, reports_exhaustion
 
 # Also holds the account-wide records of exhausted limits. Callers cannot choose another folder.
 SANDBOX_ROOT = Path(tempfile.gettempdir()).resolve() / "atm-synthetic-sandbox"
-# Decided by role and not by the adapter, so that no other adapter can lift it
-UNCONFINED = {Role.CODEX: "its read-only mode is not documented to keep file reads inside the sandbox folder"}
 # The CLIs find their own sign-in through the profile folders. ATM never reads it. API keys are not passed on.
 ENVIRONMENT = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA",
                "LOCALAPPDATA", "PROGRAMDATA")
 EXHAUSTED = {Kind.CONFIRMED_EXHAUSTED: (Availability.CONFIRMED_EXHAUSTED, PauseReason.CONFIRMED_EXHAUSTED),
              Kind.SUSPECTED_EXHAUSTED: (Availability.SUSPECTED_EXHAUSTED, PauseReason.SUSPECTED_EXHAUSTED)}
-BLOCKING = {availability for availability, _ in EXHAUSTED.values()}
+EXHAUSTED_REASON = dict(EXHAUSTED.values())
+BLOCKING = set(EXHAUSTED_REASON)
 
 
 class UnsafeSandbox(Exception):
@@ -88,13 +87,23 @@ def make_sandbox() -> tuple[Path, tuple[int, ...]]:
     SANDBOX_ROOT.mkdir(exist_ok=True)
     sandbox = SANDBOX_ROOT / str(uuid.uuid4())
     sandbox.mkdir()
-    made = identity(sandbox)
+    try:
+        made = identity(sandbox)
+    except OSError as error:  # nothing proves that the path still leads to the new folder, so it is not deleted
+        raise UnsafeSandbox(f"the new sandbox folder {sandbox.name} could not be identified and was left in place: "
+                            f"{type(error).__name__}") from error
     try:
         check_sandbox(SANDBOX_ROOT, sandbox)
-    except BaseException:
-        remove_sandbox(sandbox, made)
+    except BaseException as error:
+        note_cleanup(error, remove_sandbox(sandbox, made))
         raise
     return sandbox, made
+
+
+def note_cleanup(error: BaseException, problem: str) -> None:
+    """A failed cleanup is reported with the first error, not instead of it."""
+    if problem:
+        error.add_note(f"cleanup: {problem}")
 
 
 def remove_sandbox(sandbox: Path, made: tuple[int, ...]) -> str:
@@ -131,6 +140,7 @@ class RealDispatcher:
         self._observations: dict[Role, Quota] = {}
         self._ticket: LaunchTicket | None = None
         self._ticket_lock = Lock()
+        self._claim_text: str | None = None  # the account record of this dispatcher's own unfinished run
 
     def quota(self, role: Role) -> Quota:
         """No CLI reports its remaining quota, so this is unknown unless a run or the caller supplied an observation.
@@ -151,20 +161,22 @@ class RealDispatcher:
     def _from_history(self, role: Role) -> Quota | None:
         """The last exhausted limit in this database. Later runs do not end it, whatever their result."""
         records = [event for task in self._store.tasks() if task.role is role for event in self._store.events(task.id)
-                   if event.to_status is Status.PAUSED and "exhausted_agent" in event.details]
+                   if reports_exhaustion(event)]
         if not records:
             return None
         last = max(records, key=lambda each: each.id)
         return self._exhausted_quota(last.details.get("observation"), datetime.fromisoformat(last.at))
 
     def _from_account(self, role: Role) -> Quota | None:
-        """The last exhausted limit in any database of this account."""
+        """The last exhausted limit in any database of this account, or a run whose end was never recorded."""
         try:
             text = self._account_file(role).read_text("utf-8")
         except FileNotFoundError:
             return None
         except (OSError, ValueError):
             text = ""
+        if text and text == self._claim_text:
+            return None
         try:
             seen = json.loads(text)
         except (ValueError, RecursionError):
@@ -186,28 +198,81 @@ class RealDispatcher:
         return Quota(Availability.SUSPECTED_EXHAUSTED, at, "ATM", "unreadable record of an exhausted limit")
 
     def _remember(self, role: Role, quota: Quota) -> bool:
-        """False if the account-wide record could not be written. This dispatcher and the task's history still block."""
-        self._observations[role] = quota
+        """False if the account-wide record could not be written and read back. This dispatcher blocks in any case."""
+        text = json.dumps(quota.as_dict())
         try:
-            check_root(SANDBOX_ROOT)
-            SANDBOX_ROOT.mkdir(exist_ok=True)
-            self._account_file(role).write_text(json.dumps(quota.as_dict()), "utf-8")
-        except (OSError, UnsafeSandbox):
+            with account_guard():  # a launch in progress either sees this block or is past its last check
+                self._observations[role] = quota
+                check_root(SANDBOX_ROOT)
+                SANDBOX_ROOT.mkdir(exist_ok=True)
+                self._account_file(role).write_text(text, "utf-8")
+                return self._account_file(role).read_text("utf-8") == text
+        except (OSError, ValueError, UnsafeSandbox):
+            self._observations[role] = quota
             return False
-        return True
+
+    def _keep_in_journal(self, role: Role, reason: PauseReason, details: dict[str, object]) -> None:
+        """Keep an exhausted limit that no task of its own can hold, e.g. because the task was cancelled.
+
+        A separate paused task holds it, written in one transaction, so that the cancelled task stays as it is.
+        """
+        task_id = str(uuid.uuid4())
+        with account_guard(), self._store._transaction():
+            now = utc_text(datetime.now(timezone.utc))
+            self._store._db.execute(
+                "INSERT INTO tasks(id, title, description, role, status, pause_reason, created_at, updated_at)"
+                " VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                (task_id, f"Exhausted limit of {role.value}", "Record made by ATM. It keeps real launches blocked.",
+                 role.value, Status.PAUSED.value, reason.value, now, now))
+            self._store._add_event(task_id, now, None, Status.QUEUED, {"role": role.value})
+            self._store._add_event(task_id, now, Status.QUEUED, Status.PAUSED, {"reason": reason.value, **details})
+
+    def _claim(self, role: Role) -> None:
+        """Before a run: a record that blocks the whole account until the end of the run is recorded.
+
+        So if ATM crashes, or a limit cannot be written afterwards, every database stays blocked. Without this
+        record there is no launch. Call it with the account guard.
+        """
+        blocked = self.quota(role)
+        if blocked.availability in BLOCKING:
+            raise LaunchBlocked(f"{role.value} quota became {blocked.availability.value} before the start")
+        text = json.dumps(Quota(Availability.SUSPECTED_EXHAUSTED, datetime.now(timezone.utc), "ATM",
+                                f"the end of real run {uuid.uuid4()} was not recorded").as_dict())
+        try:
+            with self._account_file(role).open("x", encoding="utf-8") as file:  # never replaces another record
+                self._claim_text = text
+                file.write(text)
+            if self._account_file(role).read_text("utf-8") != text:
+                raise OSError("the record differs")
+        except (OSError, ValueError) as error:
+            self._release(role)
+            raise LaunchBlocked(f"the account record cannot be written: {type(error).__name__}") from error
+
+    def _release(self, role: Role) -> None:
+        """Remove only this dispatcher's own claim. If that is not possible, the account stays blocked."""
+        try:
+            with account_guard():
+                if self._claim_text and self._account_file(role).read_text("utf-8") == self._claim_text:
+                    self._account_file(role).unlink()
+        except (OSError, ValueError):
+            pass
+        self._claim_text = None
 
     def record_quota(self, role: Role, quota: Quota) -> None:
         """An observation from the caller. It can report an exhausted limit, but cannot end one."""
         if quota.observed_at > datetime.now(timezone.utc):
             raise UnorderedQuota("observation time is in the future")
         if quota.availability in BLOCKING:
-            self._remember(role, quota)
+            if not self._remember(role, quota):
+                self._keep_in_journal(role, EXHAUSTED_REASON[quota.availability], {
+                    "exhausted_agent": role.value, "account_record": False, "observation": quota.as_dict()})
             return
-        if self.quota(role).availability in BLOCKING:
-            raise UnorderedQuota("an exhausted state cannot be ended by an observation from the caller")
-        if role in self._observations and quota.observed_at < self._observations[role].observed_at:
-            raise UnorderedQuota("older than the observation already held")
-        self._observations[role] = quota
+        with account_guard():
+            if self.quota(role).availability in BLOCKING:
+                raise UnorderedQuota("an exhausted state cannot be ended by an observation from the caller")
+            if role in self._observations and quota.observed_at < self._observations[role].observed_at:
+                raise UnorderedQuota("older than the observation already held")
+            self._observations[role] = quota
 
     def issue_ticket(self, task_id: str, role: Role, accept_unknown_quota: bool) -> LaunchTicket:
         """Replaces any earlier unused ticket."""
@@ -270,7 +335,10 @@ class RealDispatcher:
         reasons, program = self._check(task, ticket if ticket is held else None, quota)
         if reasons:
             raise LaunchBlocked("; ".join(reasons))
-        self._observations.pop(task.role, None)  # an earlier observation says nothing about the time after this run
+        with account_guard():
+            held_quota = self._observations.get(task.role)
+            if held_quota and held_quota.availability not in BLOCKING:
+                del self._observations[task.role]  # it says nothing about the time after this run
         adapter = self._adapters[task.role]
         with only_run():
             approved = identity(program)
@@ -278,16 +346,18 @@ class RealDispatcher:
             try:
                 command = [str(program), *adapter.arguments(sandbox)]
                 environment, prompt = safe_environment(sandbox), adapter.prompt(task)
-                run = self._store._start(task_id, {
-                    "agent": task.role.value, "emulated": False, "quota": quota.as_dict(),
-                    "quota_override": quota.availability is Availability.UNKNOWN,
-                    "ticket_at": utc_text(ticket.at)})[1]
-            except InvalidTransition:
-                remove_sandbox(sandbox, made)
-                raise LaunchBlocked("the task changed before the start") from None
-            except BaseException:
-                remove_sandbox(sandbox, made)
-                raise
+                with account_guard():
+                    self._claim(task.role)
+                    run = self._store._start(task_id, {
+                        "agent": task.role.value, "emulated": False, "quota": quota.as_dict(),
+                        "quota_override": quota.availability is Availability.UNKNOWN,
+                        "ticket_at": utc_text(ticket.at)})[1]
+            except BaseException as error:
+                self._release(task.role)
+                if isinstance(error, InvalidTransition):
+                    error = LaunchBlocked("the task changed before the start")
+                note_cleanup(error, remove_sandbox(sandbox, made))
+                raise error
 
             def changed() -> str:
                 if not self._live(task_id, run):
@@ -297,6 +367,11 @@ class RealDispatcher:
                 if (quota.availability is Availability.AVAILABLE
                         and datetime.now(timezone.utc) - quota.observed_at > MAX_QUOTA_AGE):
                     return "the quota observation became stale before the start"
+                current = self.quota(task.role).availability
+                if current in BLOCKING:
+                    return f"the quota became {current.value} before the start"
+                if not self._account_file(task.role).exists():
+                    return "the account record of this run is missing"
                 if identity(program) != approved:
                     return "the program file changed before the start"
                 check_sandbox(SANDBOX_ROOT, sandbox)
@@ -304,7 +379,8 @@ class RealDispatcher:
 
             @contextmanager
             def gate() -> Iterator[None]:
-                with self._store._transaction():  # a cancellation is either seen here or waits until the start is over
+                # A cancellation or a new block is either seen here or waits until the start is over
+                with account_guard(), self._store._transaction():
                     reason = changed()
                     if reason:
                         raise NotStarted(reason)
@@ -317,6 +393,8 @@ class RealDispatcher:
             except BaseException:
                 self._store._abandon(task_id)  # stays running until the owner calls recover or cancels it
                 raise
+            finally:
+                self._claim_text = None  # a claim that is still there blocks this dispatcher too
 
     def _live(self, task_id: str, run: int) -> bool:
         """Another connection, such as the window, may cancel the task at any time."""
@@ -337,7 +415,7 @@ class RealDispatcher:
     def _settle(self, adapter: Adapter, task: Task, run: int, finished: Finished) -> Task:
         """A reported limit is remembered even if the task was cancelled or the run was stopped."""
         if finished.stopped:
-            outcome = (adapter.limit(parse(finished.output)[0])
+            outcome = (adapter.limit(*parse(finished.output))
                        or Outcome(Kind.AMBIGUOUS, finished.stopped))
         else:
             outcome = adapter.interpret(finished.exit_code, finished.output)
@@ -345,24 +423,30 @@ class RealDispatcher:
             availability, reason = EXHAUSTED[outcome.kind]
             observation = Quota(availability, datetime.now(timezone.utc), f"{adapter.name} output", clean(outcome.text))
             everywhere = self._remember(task.role, observation)
-            return self._close(task, run, lambda: self._store.pause(task.id, reason, {
-                "real_run": run, "exhausted_agent": task.role.value, "limit_type": clean(outcome.limit_type),
-                "account_record": everywhere, "observation": observation.as_dict()}))
+            details = {"real_run": run, "exhausted_agent": task.role.value, "limit_type": clean(outcome.limit_type),
+                       "account_record": everywhere, "observation": observation.as_dict()}
+            if not self._close(task, run, lambda: self._store.pause(task.id, reason, details)):
+                self._keep_in_journal(task.role, reason, details)
+            return self._store.get_task(task.id)  # the claim is replaced by the limit, or stays if that failed
         if outcome.kind is Kind.AMBIGUOUS:
-            return self._close(task, run, lambda: self._interrupt(task.id, run, outcome.text, finished.exit_code))
-        result = EmulatorResult(outcome.kind is Kind.SUCCESS, clean(outcome.text))
-        return self._close(task, run, lambda: self._store._finish(task.id, run, result))
+            self._close(task, run, lambda: self._interrupt(task.id, run, outcome.text, finished.exit_code))
+        else:
+            result = EmulatorResult(outcome.kind is Kind.SUCCESS, clean(outcome.text))
+            self._close(task, run, lambda: self._store._finish(task.id, run, result))
+        self._release(task.role)
+        return self._store.get_task(task.id)
 
-    def _close(self, task: Task, run: int, change: Callable[[], Task]) -> Task:
-        """If the task was cancelled meanwhile, that stands."""
+    def _close(self, task: Task, run: int, change: Callable[[], Task]) -> bool:
+        """Whether the change was stored. If the task was cancelled meanwhile, that stands."""
         if self._live(task.id, run):
             try:
-                return change()
+                change()
+                return True
             except InvalidTransition:
                 if self._live(task.id, run):
                     raise
         self._store._abandon(task.id)
-        return self._store.get_task(task.id)
+        return False
 
     def _interrupt(self, task_id: str, run: int, cause: str, exit_code: int | None) -> Task:
         return self._store.pause(task_id, PauseReason.INTERRUPTED,

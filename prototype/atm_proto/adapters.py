@@ -6,11 +6,13 @@ codex-cli 0.180.0 and from the public documentation. No real run has confirmed t
 import json
 import re
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 
 from .models import Role, Task
+from .validation import finite, unique_keys
 
 MAX_TEXT = 8000
 SECRETS = re.compile(
@@ -19,7 +21,46 @@ SECRETS = re.compile(
     | \beyJ[\w-]+\.[\w-]+(?:\.[\w-]+)? | \bbearer\s+\S+
     | ["']?[\w-]*(?:api[_-]?key|token|secret|passw(?:or)?d)[\w-]*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)
     | [\w.+-]+@[\w-]+\.[\w.-]+""", re.IGNORECASE | re.DOTALL | re.VERBOSE)
-LIMIT_WORDS = re.compile(r"(usage|rate|weekly|session|5-hour|hit your) limit|quota|too many requests", re.IGNORECASE)
+LIMIT_WORDS = re.compile(r"(usage|rate|weekly|session|5-hour|hit your)[ _-]limit|quota|too many requests", re.IGNORECASE)
+# For lines that cannot be read as one clear event: they prove nothing, but a limit in them must not get lost
+DAMAGED_REJECTION = re.compile(r'(?=.*"rate_limit_event").*"status"\s*:\s*"rejected"', re.DOTALL)
+DAMAGED_ERROR = re.compile(r'"type"\s*:\s*"(error|turn\.failed)"|"is_error"\s*:\s*true')
+DAMAGED_429 = re.compile(r'"(api_)?error_status"\s*:\s*429\b')
+
+
+def is_text(value: object) -> bool:
+    return type(value) is str
+
+
+def is_amount(value: object) -> bool:
+    return type(value) in (int, float) and value >= 0
+
+
+def optional(check: Callable[[object], bool]) -> Callable[[object], bool]:
+    return lambda value: value is None or check(value)
+
+
+# Every documented field that may accompany a success, with its type. Anything else pauses the task.
+LIMIT_EVENT_FIELDS = {"type": is_text, "rate_limit_info": lambda value: type(value) is dict, "uuid": is_text,
+                      "session_id": is_text}
+LIMIT_FIELDS = {"status": lambda value: value in ("allowed", "allowed_warning"), "resetsAt": is_amount,
+                "rateLimitType": is_text, "utilization": is_amount, "surpassedThreshold": is_amount,
+                "overageStatus": lambda value: value in ("allowed", "allowed_warning", "rejected"),
+                "overageResetsAt": is_amount, "overageDisabledReason": is_text,
+                "isUsingOverage": lambda value: type(value) is bool}
+RESULT_FIELDS = {"type": is_text, "subtype": is_text, "is_error": lambda value: type(value) is bool, "result": is_text,
+                 "errors": lambda value: type(value) is list and all(map(is_text, value)),
+                 "api_error_status": optional(lambda value: type(value) is int), "terminal_reason": optional(is_text),
+                 "stop_reason": optional(is_text), "uuid": is_text, "session_id": is_text, "duration_ms": is_amount,
+                 "duration_api_ms": is_amount, "num_turns": is_amount, "total_cost_usd": is_amount,
+                 "usage": lambda value: type(value) is dict, "modelUsage": lambda value: type(value) is dict,
+                 "permission_denials": lambda value: type(value) is list, "fast_mode_state": is_text}
+
+
+def check_fields(record: dict, fields: dict[str, Callable[[object], bool]]) -> None:
+    for name, value in record.items():
+        if name not in fields or not fields[name](value):
+            raise ValueError(f"unexpected field or type: {name}")
 
 
 def clean(text: str) -> str:
@@ -43,20 +84,21 @@ class Outcome:
     limit_type: str = "not reported"
 
 
-def parse(output: bytes) -> tuple[list[dict], bool]:
-    """The readable events, and whether every line was one. A damaged line must not hide a reported limit."""
-    events, complete = [], True
+def parse(output: bytes) -> tuple[list[dict], list[str]]:
+    """The readable events, and the text of every other line. A repeated key at any depth makes a line unreadable."""
+    events, damaged = [], []
     for line in output.splitlines():
         if line.strip():
             try:
-                event = json.loads(line.decode("utf-8"))
+                event = json.loads(line.decode("utf-8"), object_pairs_hook=unique_keys, parse_float=finite,
+                                   parse_constant=finite)
             except (ValueError, RecursionError):
                 event = None
             if isinstance(event, dict) and isinstance(event.get("type"), str):
                 events.append(event)
             else:
-                complete = False
-    return events, complete
+                damaged.append(line.decode("utf-8", "replace"))
+    return events, damaged
 
 
 class Adapter:
@@ -79,17 +121,20 @@ class Adapter:
 
     def interpret(self, exit_code: int | None, output: bytes) -> Outcome:
         """A reported limit always wins. Otherwise only a complete and consistent answer is a success or a failure."""
-        events, complete = parse(output)
-        limit = self.limit(events)
+        events, damaged = parse(output)
+        limit = self.limit(events, damaged)
         if limit:
             return limit
         try:
-            return self.read(exit_code, events) if complete else Outcome(Kind.AMBIGUOUS, "malformed output")
+            return Outcome(Kind.AMBIGUOUS, "malformed output") if damaged else self.read(exit_code, events)
         except (ValueError, TypeError, AttributeError, LookupError):
             return Outcome(Kind.AMBIGUOUS, "malformed output")
 
-    def limit(self, events: list[dict]) -> Outcome | None:
+    def limit(self, events: list[dict], damaged: list[str]) -> Outcome | None:
         """Evidence of an exhausted limit anywhere in the output, even if the rest is damaged or incomplete."""
+        return self.reported_limit(events) or damaged_limit(damaged)
+
+    def reported_limit(self, events: list[dict]) -> Outcome | None:
         raise NotImplementedError
 
     def read(self, exit_code: int | None, events: list[dict]) -> Outcome:
@@ -100,8 +145,17 @@ def suspected(events: list[dict]) -> Outcome | None:
     """Wording is not proof of an exhausted limit, but it is enough to stop."""
     for event in events:
         text = json.dumps(event, ensure_ascii=False)
-        if LIMIT_WORDS.search(text) or event.get("api_error_status") == 429:
+        if LIMIT_WORDS.search(text) or 429 in (event.get("api_error_status"), event.get("error_status")):
             return Outcome(Kind.SUSPECTED_EXHAUSTED, text)
+    return None
+
+
+def damaged_limit(damaged: list[str]) -> Outcome | None:
+    """A cut-off or self-contradicting line cannot confirm a limit, but a limit it mentions must block."""
+    for line in damaged:
+        if DAMAGED_REJECTION.search(line) or DAMAGED_429.search(line) or (
+                DAMAGED_ERROR.search(line) and LIMIT_WORDS.search(line)):
+            return Outcome(Kind.SUSPECTED_EXHAUSTED, "a damaged output line reported a limit")
     return None
 
 
@@ -114,7 +168,7 @@ class ClaudeCode(Adapter):
                 "--disallowedTools", "mcp__*", "--strict-mcp-config", "--disable-slash-commands",
                 "--permission-mode", "dontAsk", "--no-session-persistence", "--no-chrome"]
 
-    def limit(self, events: list[dict]) -> Outcome | None:
+    def reported_limit(self, events: list[dict]) -> Outcome | None:
         for event in events:
             info = event.get("rate_limit_info")
             if event["type"] == "rate_limit_event" and isinstance(info, dict) and info.get("status") == "rejected":
@@ -122,30 +176,45 @@ class ClaudeCode(Adapter):
                 kind = info.get("rateLimitType")
                 return Outcome(Kind.CONFIRMED_EXHAUSTED, "the CLI reported a rejected rate limit",
                                kind if isinstance(kind, str) and kind.strip() else "not reported")
-        return suspected([event for event in events if event["type"] == "error" or event["type"] == "result"
-                          and event.get("is_error") is not False])
+        return suspected([error for error in map(self.reported_error, events) if error])
+
+    @staticmethod
+    def reported_error(event: dict) -> dict | None:
+        """What an event says about an error, without an answer that may merely talk about limits."""
+        if event["type"] == "error" or event["type"] == "result" and event.get("is_error") is not False:
+            return event
+        return {name: event[name] for name in ("error", "errors", "error_status", "api_error_status")
+                if event.get(name)} or None
 
     def read(self, exit_code: int | None, events: list[dict]) -> Outcome:
         kinds = [event["type"] for event in events]
         for event in events:
-            if event["type"] == "rate_limit_event" and event["rate_limit_info"]["status"] not in (
-                    "allowed", "allowed_warning"):
-                raise ValueError("unknown limit status")
+            if event["type"] == "rate_limit_event":
+                info = event["rate_limit_info"]
+                check_fields(event, LIMIT_EVENT_FIELDS)
+                check_fields(info, LIMIT_FIELDS)
+                if "status" not in info or info.get("isUsingOverage") and info.get("overageStatus") == "rejected":
+                    raise ValueError("a limit without a status, or one that contradicts itself")
         if kinds.count("result") != 1 or "error" in kinds:
             return Outcome(Kind.AMBIGUOUS, "no single final result")
         position = kinds.index("result")
         if not set(kinds[position + 1:]) <= {"system", "rate_limit_event"}:
             return Outcome(Kind.AMBIGUOUS, "more output after the final result")
+        if len({event["session_id"] for event in events if "session_id" in event}) > 1:
+            return Outcome(Kind.AMBIGUOUS, "the output belongs to more than one session")
         result = events[position]
+        check_fields(result, RESULT_FIELDS)
         failed, subtype = result["is_error"], result["subtype"]
-        if type(failed) is not bool or type(subtype) is not str or type(exit_code) is not int:
-            raise TypeError("wrong field type")
+        if type(exit_code) is not int:
+            raise TypeError("no exit code")
         if failed != (exit_code != 0) or not failed and (
                 subtype != "success" or result.get("api_error_status") is not None
-                or result.get("terminal_reason") not in (None, "completed")):
+                or result.get("terminal_reason") not in (None, "completed")
+                or result.get("stop_reason") not in (None, "end_turn", "stop_sequence")
+                or any(map(self.reported_error, events))):
             return Outcome(Kind.AMBIGUOUS, "the final result contradicts itself or the exit code")
         text = result["result"] if subtype == "success" else "; ".join(result["errors"]) or subtype
-        if type(text) is not str or not text.strip():
+        if not text.strip():
             return Outcome(Kind.AMBIGUOUS, "the final result is empty")
         return Outcome(Kind.FAILURE if failed else Kind.SUCCESS, text)
 
@@ -158,7 +227,7 @@ class CodexCli(Adapter):
                 "--ephemeral", "--ignore-user-config", "--ignore-rules", "--web-search", "disabled",
                 "--no-subagents", "--color", "never", "-"]
 
-    def limit(self, events: list[dict]) -> Outcome | None:
+    def reported_limit(self, events: list[dict]) -> Outcome | None:
         return suspected([event for event in events if event["type"] in ("turn.failed", "error")])
 
     def read(self, exit_code: int | None, events: list[dict]) -> Outcome:

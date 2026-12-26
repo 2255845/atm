@@ -12,8 +12,8 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from math import isfinite
 
-from .models import (TRANSITIONS, Availability, EmulatorResult, Event, InvalidResult, PauseReason, Quota, Status, Task,
-                     utc_text)
+from .models import (TRANSITIONS, Availability, EmulatorResult, Event, InvalidResult, PauseReason, Quota, Role, Status,
+                     Task, utc_text)
 from .orchestrator import BLOCKS
 from .store import SCHEMA, Store
 
@@ -23,7 +23,11 @@ EXHAUSTED_REASONS = {PauseReason.CONFIRMED_EXHAUSTED: Availability.CONFIRMED_EXH
                      PauseReason.SUSPECTED_EXHAUSTED: Availability.SUSPECTED_EXHAUSTED}
 MAX_QUOTA_AGE = timedelta(minutes=5)
 TICKET_LIFETIME = timedelta(minutes=2)
-WRITING_TIME = timedelta(seconds=30)  # between the last check of a real launch and its event, e.g. for a busy database
+# Between the first check of a real launch and its event, e.g. for a busy database. It permits nothing: the launch is
+# checked again before the program may run, so a late event must be followed by an end without a program.
+WRITING_TIME = timedelta(seconds=30)
+# No real run for these roles. Decided by role and not by the adapter, so that no other adapter can lift it.
+UNCONFINED = {Role.CODEX: "its read-only mode is not documented to keep file reads inside the sandbox folder"}
 
 
 def require(condition: bool, message: str) -> None:
@@ -88,18 +92,40 @@ def validate(store: Store) -> None:
         counter = [tuple(row) for row in read(db, "SELECT name, seq FROM sqlite_sequence LIMIT 2")]
         require(counter == ([("events", count)] if count else []) and all(type(seq) is int for _, seq in counter),
                 "the event counter does not match the event history")
-        checked = 0
+        checked, journal = 0, []
         for row in read(db, "SELECT * FROM tasks ORDER BY created_at, rowid"):
             task = Store._task(row)
             events = read_events(db, task.id)
             check_task(task, events)
             checked += len(events)
+            journal += ((event, task.role) for event in events)
         require(checked == count, "some events belong to no task")
+        check_real_starts(journal)
     except (ValueError, TypeError, AttributeError, LookupError, OverflowError, RecursionError, InvalidResult) as error:
         raise ValueError(f"damaged or incomplete ATM prototype database: {type(error).__name__}: {error}") from error
     finally:
         if db.in_transaction:
             db.execute("ROLLBACK")
+
+
+def reports_exhaustion(event: Event) -> bool:
+    """A limit of a real CLI. Simulated ones are recorded without this name and concern only the emulators."""
+    return event.to_status is Status.PAUSED and "exhausted_agent" in event.details
+
+
+def is_real_start(event: Event) -> bool:
+    return event.to_status is Status.RUNNING and event.details.get("emulated") is False
+
+
+def check_real_starts(journal: list[tuple[Event, Role]]) -> None:
+    """Across all tasks: nothing ends an exhausted state, so no real run of that agent can start after it."""
+    exhausted: dict[Role, int] = {}
+    for event, role in sorted(journal, key=lambda each: each[0].id):
+        if reports_exhaustion(event):
+            exhausted.setdefault(role, event.id)
+        elif is_real_start(event):
+            require(role not in exhausted, f"the real run in event {event.id} started after the exhausted limit in "
+                                           f"event {exhausted.get(role)}")
 
 
 def check_task(task: Task, events: list[Event]) -> None:
@@ -121,6 +147,10 @@ def check_task(task: Task, events: list[Event]) -> None:
         require(details_match(task, event, previous), f"unexpected details: {where}")
         json.dumps(event.details, ensure_ascii=False, allow_nan=False).encode()  # must be displayable
         previous = event
+    for event, following in zip(events, [*events[1:], None]):
+        if is_real_start(event) and is_late(event):
+            require(following is not None and ended_without_program(following),
+                    f"event {event.id} of task {task.id} started a real run without a valid permission")
     require(task.status is previous.to_status, f"the status of task {task.id} differs from its event history")
     require((task.created_at, task.updated_at) == (events[0].at, previous.at),
             f"the times of task {task.id} differ from its event history")
@@ -145,7 +175,7 @@ def details_match(task: Task, event: Event, previous: Event | None) -> bool:
         case Status.PAUSED:
             reason = PauseReason(details["reason"])
             notes = {key: value for key, value in details.items() if key != "reason"}
-            if previous.to_status is Status.RUNNING and previous.details.get("emulated") is False and (
+            if is_real_start(previous) and (
                     REAL_PAUSE_KEYS & notes.keys() or reason in BLOCKS.values()):
                 check_real_pause(task, event, previous, notes, reason)
                 return True
@@ -173,7 +203,9 @@ def read_quota(seen: dict[str, object]) -> Quota:
 
 
 def check_real_dispatch(task: Task, event: Event, details: dict[str, object]) -> None:
-    """A real run needs a fresh ticket, and either a fresh available quota or an accepted unknown one."""
+    """A real run needs a permitted role, a fresh ticket, and a fresh available quota or an accepted unknown one."""
+    require(task.role not in UNCONFINED,
+            f"{task.role.value} may not have a real run: event {event.id} of task {task.id}")
     quota, ticket_at, at = read_quota(details["quota"]), details["ticket_at"], datetime.fromisoformat(event.at)
     require(utc_text(datetime.fromisoformat(ticket_at)) == ticket_at
             and timedelta(0) <= at - datetime.fromisoformat(ticket_at) <= TICKET_LIFETIME + WRITING_TIME
@@ -183,6 +215,19 @@ def check_real_dispatch(task: Task, event: Event, details: dict[str, object]) ->
                            "quota_override": quota.availability is Availability.UNKNOWN, "ticket_at": ticket_at})
             and quota.availability in (Availability.AVAILABLE, Availability.UNKNOWN),
             f"the recorded real dispatch of task {task.id} contradicts its outcome")
+
+
+def is_late(event: Event) -> bool:
+    """Recorded when the ticket or the quota observation was no longer valid. The program may not run after that."""
+    at, quota = datetime.fromisoformat(event.at), read_quota(event.details["quota"])
+    return (at - datetime.fromisoformat(event.details["ticket_at"]) > TICKET_LIFETIME
+            or quota.availability is Availability.AVAILABLE and at - quota.observed_at > MAX_QUOTA_AGE)
+
+
+def ended_without_program(event: Event) -> bool:
+    """No answer, no reported limit and no exit code."""
+    return event.to_status is Status.CANCELLED or (
+        event.to_status is Status.PAUSED and not reports_exhaustion(event) and event.details.get("exit_code") is None)
 
 
 def check_real_pause(task: Task, event: Event, previous: Event, notes: dict[str, object], reason: PauseReason) -> None:
