@@ -39,6 +39,10 @@ BLOCKING = set(EXHAUSTED_REASON)
 UNPROVEN = "it is unresolved whether an earlier limit was lost, and nothing in this prototype can establish that"
 
 
+class NotShared(OSError):
+    """A limit is known to this process, and to its journal if that worked, but maybe to no other database."""
+
+
 class UnsafeSandbox(Exception):
     """The folder cannot be proven to be a plain folder inside the sandbox."""
 
@@ -148,6 +152,10 @@ class RealDispatcher:
         self._ticket: LaunchTicket | None = None
         self._ticket_lock = Lock()
         self._claim_text: str | None = None  # the account record of this dispatcher's own unfinished run
+        try:
+            process.join()
+        except OSError as error:  # it could learn of a limit that a launch elsewhere would never see
+            raise LaunchBlocked(f"real launches cannot be checked, and nothing was started: {error}") from error
 
     def quota(self, role: Role) -> Quota:
         """No CLI reports its remaining quota, so this is unknown unless a run or the caller supplied an observation.
@@ -222,7 +230,8 @@ class RealDispatcher:
     def _remember(self, role: Role, quota: Quota) -> bool:
         """False if the account record could not be written and read back. Then the block is shared in another way.
 
-        In either case it returns only when every launch either sees the block or was started before.
+        In either case it returns only when every launch either sees the block or was started before. If that cannot be
+        established, it raises NotShared: a wait or a journal does not show that another process knows of the block.
         """
         text = json.dumps(quota.as_dict())
         try:
@@ -238,17 +247,39 @@ class RealDispatcher:
                     return True
         except (OSError, ValueError, UnsafeSandbox):
             self._observations[role] = quota
-        self._remember_elsewhere(role, quota)
+        shared = self._remember_elsewhere(role, quota) or self._holds_claim(role)
         try:
             process.wait_for_handoff()
-        except OSError:
-            process.latch(role.value, block=True)
-            raise
+        except OSError as error:
+            try:
+                process.latch(role.value, block=True)
+            except OSError:
+                pass  # reported below in any case
+            raise NotShared(f"the limit may not be known to a launch in progress: {error}") from error
+        if not shared:
+            raise NotShared("the limit could not be shared with other databases and processes")
         return False
 
+    def _try_to_remember(self, role: Role, quota: Quota) -> tuple[bool, NotShared | None]:
+        """Like `_remember`, but the caller raises the error itself, after it has written its journal."""
+        try:
+            return self._remember(role, quota), None
+        except NotShared as error:
+            return False, error
+
+    def _holds_claim(self, role: Role) -> bool:
+        """Whether the record made before this dispatcher's own run is still there. It blocks all other databases."""
+        try:
+            return bool(self._claim_text) and self._account_file(role).read_text("utf-8") == self._claim_text
+        except (OSError, ValueError):
+            return False
+
     @staticmethod
-    def _remember_elsewhere(role: Role, quota: Quota) -> None:
-        """In a file of its own, which needs no guard and which no run removes, or else in the shared latch."""
+    def _remember_elsewhere(role: Role, quota: Quota) -> bool:
+        """In a file of its own, which needs no guard and which no run removes, or else in the shared latch.
+
+        False if neither worked. This process still blocks then.
+        """
         text = json.dumps(Quota(Availability.SUSPECTED_EXHAUSTED, quota.observed_at, "ATM",
                                 f"{quota.availability.value}, but the usual record could not be written").as_dict())
         path = SANDBOX_ROOT / f"exhausted-{role.value}-{uuid.uuid4()}.json"
@@ -258,13 +289,13 @@ class RealDispatcher:
             with path.open("x", encoding="utf-8") as file:
                 file.write(text)
             if path.read_text("utf-8") == text:
-                return
+                return True
         except (OSError, ValueError, UnsafeSandbox):
             pass
         try:
-            process.latch(role.value, block=True)
+            return process.latch(role.value, block=True)
         except OSError:
-            pass  # this process and its journal still block, and a launch of its own keeps its claim
+            return False
 
     def _keep_in_journal(self, role: Role, reason: PauseReason, details: dict[str, object]) -> None:
         """Keep an exhausted limit that no task of its own can hold, e.g. because the task was cancelled.
@@ -325,9 +356,14 @@ class RealDispatcher:
         if quota.observed_at > datetime.now(timezone.utc):
             raise UnorderedQuota("observation time is in the future")
         if quota.availability in BLOCKING:
-            if not self._remember(role, quota):
-                self._keep_in_journal(role, EXHAUSTED_REASON[quota.availability], {
-                    "exhausted_agent": role.value, "account_record": False, "observation": quota.as_dict()})
+            everywhere, problem = self._try_to_remember(role, quota)
+            try:
+                if not everywhere:
+                    self._keep_in_journal(role, EXHAUSTED_REASON[quota.availability], {
+                        "exhausted_agent": role.value, "account_record": False, "observation": quota.as_dict()})
+            finally:
+                if problem:  # the more serious of the two errors
+                    raise problem
             return
         with account_guard():
             if self.quota(role).availability in BLOCKING:
@@ -399,7 +435,10 @@ class RealDispatcher:
         reasons, program = self._check(task, ticket if ticket is held else None, quota)
         if reasons:
             if quota.availability in BLOCKING and self._from_account(task.role) is None:
-                self._remember(task.role, quota)  # known only here so far, e.g. from this journal after a restart
+                # Known only here so far, e.g. from this journal after a restart
+                problem = self._try_to_remember(task.role, quota)[1]
+                if problem:
+                    reasons.append(str(problem))
             raise LaunchBlocked("; ".join(reasons))
         with account_guard():
             held_quota = self._observations.get(task.role)
@@ -497,26 +536,29 @@ class RealDispatcher:
         if outcome.kind in EXHAUSTED:
             availability, reason = EXHAUSTED[outcome.kind]
             observation = Quota(availability, datetime.now(timezone.utc), f"{adapter.name} output", clean(outcome.text))
-            everywhere = self._remember(task.role, observation)
+            everywhere, problem = self._try_to_remember(task.role, observation)
             details = {"real_run": run, "exhausted_agent": task.role.value, "limit_type": clean(outcome.limit_type),
                        "account_record": everywhere, "observation": observation.as_dict()}
             if not self._close(task, run, lambda: self._store.pause(task.id, reason, details)):
                 self._keep_in_journal(task.role, reason, details)
+            if problem:
+                raise problem
             return self._store.get_task(task.id)  # the claim is replaced by the limit, or stays if that failed
         if outcome.unresolved and finished.started:
             suspicion = Quota(Availability.SUSPECTED_EXHAUSTED, datetime.now(timezone.utc), f"{adapter.name} output",
                               "the output is not a complete and consistent answer, so a limit may have been missed")
-            everywhere = self._remember(task.role, suspicion)
-            self._close(task, run, lambda: self._interrupt(task.id, run, outcome.text, finished.exit_code))
+            everywhere, problem = self._try_to_remember(task.role, suspicion)
+            self._close(task, run, lambda: self._interrupt(task.id, run, clean(outcome.text), finished.exit_code))
             self._keep_in_journal(task.role, PauseReason.SUSPECTED_EXHAUSTED, {
                 "real_run": run, "exhausted_agent": task.role.value, "limit_type": clean(outcome.limit_type),
                 "account_record": everywhere, "observation": suspicion.as_dict()})
+            if problem:
+                raise problem
             return self._store.get_task(task.id)
         if outcome.kind is Kind.AMBIGUOUS:
             self._close(task, run, lambda: self._interrupt(task.id, run, outcome.text, finished.exit_code))
         else:
-            result = EmulatorResult(outcome.kind is Kind.SUCCESS, clean(outcome.text))
-            self._close(task, run, lambda: self._store._finish(task.id, run, result))
+            self._close(task, run, lambda: self._store._finish(task.id, run, EmulatorResult(True, clean(outcome.text))))
         self._release(task.role)
         return self._store.get_task(task.id)
 
@@ -548,7 +590,10 @@ class RealDispatcher:
             role = self._store.get_task(task_id).role
             suspicion = Quota(Availability.SUSPECTED_EXHAUSTED, datetime.now(timezone.utc), "ATM",
                               "the end of a run is unknown")
+            everywhere, problem = self._try_to_remember(role, suspicion)
             self._keep_in_journal(role, PauseReason.SUSPECTED_EXHAUSTED, {
-                "exhausted_agent": role.value, "account_record": self._remember(role, suspicion),
-                "observation": suspicion.as_dict()})
-            return self._interrupt(task_id, last.id, "ATM stopped during the run", None)
+                "exhausted_agent": role.value, "account_record": everywhere, "observation": suspicion.as_dict()})
+            task = self._interrupt(task_id, last.id, "ATM stopped during the run", None)
+            if problem:
+                raise problem
+            return task

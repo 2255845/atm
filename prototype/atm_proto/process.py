@@ -25,11 +25,12 @@ CREATE_SUSPENDED = 0x4
 KILL_ON_JOB_CLOSE = 0x2000
 EXTENDED_LIMIT_INFORMATION = 9
 ERROR_ALREADY_EXISTS = 183
-WAIT_OBJECT_0, WAIT_ABANDONED = 0, 0x80
+WAIT_OBJECT_0, WAIT_ABANDONED, WAIT_TIMEOUT = 0, 0x80, 0x102
 GUARD_SECONDS = 10
 _guard = RLock()
 _events: dict[str, int] = {}  # name -> handle, never closed, so that an event lasts as long as this process
 _latched: set[str] = set()
+_joined: dict[str, bool] = {}  # run name -> whether this process was the first one
 
 
 class LaunchBlocked(Exception):
@@ -101,9 +102,11 @@ def account_guard() -> Iterator[None]:
             raise OSError("the account guard could not be created")
         try:
             # Abandoned means that its owner crashed. The records are read again afterwards, so that is no problem.
-            if windows_function("kernel32", "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)(
-                    handle, int(GUARD_SECONDS * 1000)) not in (WAIT_OBJECT_0, WAIT_ABANDONED):
+            result = wait(handle, int(GUARD_SECONDS * 1000))
+            if result == WAIT_TIMEOUT:
                 raise TimeoutError("the account guard is busy")
+            if result not in (WAIT_OBJECT_0, WAIT_ABANDONED):
+                raise OSError("the account guard could not be taken")
             try:
                 yield
             finally:
@@ -128,20 +131,36 @@ def wait_for_handoff() -> None:
             continue
 
 
+def wait(handle: int, milliseconds: int) -> int:
+    return windows_function("kernel32", "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)(
+        handle, milliseconds)
+
+
 def shared_event(name: str) -> int:
-    """A named Windows event, clear when it is made, or 0 on another system. It is gone when no process uses it."""
-    if not _events.get(name) and sys.platform == "win32":
-        handle = windows_function("kernel32", "CreateEventW", wintypes.HANDLE, wintypes.LPVOID, wintypes.BOOL,
-                                  wintypes.BOOL, wintypes.LPCWSTR)(None, True, False, name)
-        if not handle:
-            raise OSError("a shared event could not be opened")
-        _events[name] = handle
+    """A named Windows event, clear when it is made, or 0 on another system. It is gone when no process uses it.
+
+    The two events of `join` are opened before any other, so they last at least as long. One of them is a token:
+    it is set when it is made, and the first process that waits for it clears it.
+    """
+    token = f"{RUN_NAME}-first"
+    for each in (f"{RUN_NAME}-several", token, name):
+        if not _events.get(each) and sys.platform == "win32":
+            handle = windows_function("kernel32", "CreateEventW", wintypes.HANDLE, wintypes.LPVOID, wintypes.BOOL,
+                                      wintypes.BOOL, wintypes.LPCWSTR)(None, each != token, each == token, each)
+            if not handle:
+                raise OSError("a shared event could not be opened")
+            _events[each] = handle
     return _events.get(name, 0)
 
 
 def is_set(event: int) -> bool:
-    return bool(event) and windows_function("kernel32", "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE,
-                                            wintypes.DWORD)(event, 0) == WAIT_OBJECT_0
+    """Raises OSError if Windows does not clearly answer: a failed read must never look like a clear event."""
+    if not event:
+        return False
+    result = wait(event, 0)
+    if result not in (WAIT_OBJECT_0, WAIT_TIMEOUT):
+        raise OSError("a shared event could not be read")
+    return result == WAIT_OBJECT_0
 
 
 def change_event(function: str, name: str) -> bool:
@@ -152,17 +171,35 @@ def change_event(function: str, name: str) -> bool:
     return not event or bool(windows_function("kernel32", function, wintypes.BOOL, wintypes.HANDLE)(event))
 
 
+def join() -> bool:
+    """Whether this is the only process that has used this module since a moment when none was running.
+
+    A process that learns of a limit may be unable to tell the others: every write can fail at that moment. So each
+    process withdraws the proof of all others beforehand, when it starts to use this module, and can report nothing
+    until that has worked. Raises OSError if it did not. What was withdrawn stays so while any of them runs.
+    """
+    with _guard:
+        several = f"{RUN_NAME}-several"
+        if RUN_NAME not in _joined:
+            first = is_set(shared_event(f"{RUN_NAME}-first")) or sys.platform != "win32"
+            if not first and not (change_event("SetEvent", several) and is_set(shared_event(several))):
+                raise OSError("the other ATM processes could not be told that this one runs")
+            _joined[RUN_NAME] = first
+        return _joined[RUN_NAME] and not is_set(shared_event(several))
+
+
 def continuous(role: str) -> bool:
     """Whether it is established that no limit of this role was lost before now. If not, nothing may be launched.
 
     A limit that no shared file could hold leaves no trace once every ATM process has ended, so a missing record never
     proves that there was no limit. The proof is a shared event, which is clear whenever the first process opens it and
     which `latch` clears. **Nothing in ATM sets it**: that needs a decision of the owner that ATM cannot confirm yet.
-    Only the tests set it.
+    Only the tests set it. It also counts only while this is the one process that has used this module, see `join`,
+    because another one could know of a limit and fail to clear it.
     """
     with _guard:
         try:
-            return is_set(shared_event(f"{RUN_NAME}-continuity-{role}")) and not latch(role)
+            return join() and is_set(shared_event(f"{RUN_NAME}-continuity-{role}")) and not latch(role)
         except OSError:
             return False
 

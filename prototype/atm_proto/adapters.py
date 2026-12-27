@@ -90,7 +90,6 @@ def clean(text: str) -> str:
 
 class Kind(Enum):
     SUCCESS = auto()
-    FAILURE = auto()
     CONFIRMED_EXHAUSTED = auto()
     SUSPECTED_EXHAUSTED = auto()
     AMBIGUOUS = auto()
@@ -147,7 +146,7 @@ class Adapter:
         return f"{task.title}\n\n{task.description}\n".encode("utf-8", "replace")
 
     def interpret(self, exit_code: int | None, output: bytes) -> Outcome:
-        """A reported limit always wins. Otherwise only a complete and consistent answer is a success or a failure."""
+        """A reported limit always wins. Otherwise only a complete and consistent answer is a success."""
         events, damaged = parse(output)
         limit = self.limit(events, damaged)
         if limit:
@@ -158,7 +157,7 @@ class Adapter:
             return unclear("malformed output")
 
     def interpret_stopped(self, cause: str, exit_code: int | None, output: bytes, lost: bool) -> Outcome:
-        """For a run that did not end by itself, or whose output may be incomplete. Never a success or a failure.
+        """For a run that did not end by itself, or whose output may be incomplete. Never a success.
 
         The output is read exactly as after a normal end, so a stop cannot hide what would block there.
         """
@@ -267,7 +266,7 @@ class ClaudeCode(Adapter):
                 check_fields(event, SYSTEM_FIELDS)
             elif event["type"] == "assistant":
                 check_fields(event, ASSISTANT_FIELDS)
-            elif event["type"] != "error":  # which is never part of a success or a failure
+            elif event["type"] != "error":  # which is never part of a success
                 raise ValueError("an unknown type of record")
 
     def read(self, exit_code: int | None, events: list[dict]) -> Outcome:
@@ -284,16 +283,19 @@ class ClaudeCode(Adapter):
         failed, subtype = result["is_error"], result["subtype"]
         if type(exit_code) is not int:
             raise TypeError("no exit code")
-        if failed != (exit_code != 0) or not failed and (
+        if failed and exit_code:
+            # No material in this project establishes which error of the CLI rules out a limit, so none does
+            return unclear("the CLI reported an error: " + (result.get("result", "").strip()
+                                                           or "; ".join(result.get("errors", ())) or subtype))
+        if failed or exit_code or (
                 subtype != "success" or result.get("api_error_status") is not None
                 or result.get("terminal_reason") not in (None, "completed")
                 or result.get("stop_reason") not in (None, "end_turn", "stop_sequence")
                 or any(map(self.reported_error, events))):
             return unclear("the final result contradicts itself or the exit code")
-        text = result["result"] if subtype == "success" else "; ".join(result["errors"]) or subtype
-        if not text.strip():
+        if not result["result"].strip():
             return unclear("the final result is empty")
-        return Outcome(Kind.FAILURE if failed else Kind.SUCCESS, text)
+        return Outcome(Kind.SUCCESS, result["result"])
 
 
 class CodexCli(Adapter):
@@ -321,9 +323,8 @@ class CodexCli(Adapter):
         endings = [kind for kind in kinds if kind in ("turn.completed", "turn.failed")]
         if len(endings) != 1 or kinds[-1] != endings[0] or type(exit_code) is not int:
             return unclear("no single final turn")
-        if endings[0] == "turn.failed":  # its fields are not documented, so it is kept as it is
-            return (Outcome(Kind.FAILURE, json.dumps(events[-1], ensure_ascii=False)) if exit_code
-                    else unclear("a failed turn contradicts the exit code"))
+        if endings[0] == "turn.failed":  # its fields are not documented, so it cannot rule out a limit
+            return unclear(f"the CLI reported an error: {json.dumps(events[-1], ensure_ascii=False)}")
         answers = [event["item"]["text"] for event in events
                    if event["type"] == "item.completed" and event["item"]["type"] == "agent_message"]
         if exit_code or "error" in kinds or len(answers) != 1 or type(answers[0]) is not str or not answers[0].strip():

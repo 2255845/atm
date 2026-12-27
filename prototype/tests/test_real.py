@@ -625,15 +625,31 @@ class RunTest(RealCase):
                 if reason is PauseReason.SUSPECTED_EXHAUSTED:
                     self.assert_exhausted()
 
-    def test_reported_error_fails_the_task(self):
-        task = self.launch(printing(ERROR, code=1))
-        self.assertEqual((task.status, task.error), (Status.FAILED, "Something broke"))
+    def test_reported_error_leaves_the_quota_unresolved(self):
+        """R3 M1: no material shows which errors rule out a limit, so not even a clear one gives a result."""
+        cases = {"R3 fixture": ERROR, "error subtype": {**ERROR, "subtype": "error_during_execution"},
+                 "list of errors": {"type": "result", "subtype": "error_max_turns", "is_error": True,
+                                    "errors": ["broke"]},
+                 "only a subtype": {"type": "result", "subtype": "error_max_turns", "is_error": True},
+                 "API error": {**ERROR, "api_error_status": 500},
+                 "completed": {**ERROR, "terminal_reason": "completed"}}
+        for name, event in cases.items():
+            with self.subTest(case=name):
+                self.new_database()
+                self.forget_account()
+                task = self.launch(printing(event, code=1))
+                self.assertEqual((task.status, task.pause_reason, task.error),
+                                 (Status.PAUSED, PauseReason.INTERRUPTED, None))
+                self.assertRegex(self.details(task)["cause"], "^the CLI reported an error: (.*broke|error_max_turns$)")
+                self.assertIs(self.dispatcher().quota(Role.CLAUDE).availability, Availability.SUSPECTED_EXHAUSTED)
+                self.assert_exhausted()  # also in another database
 
     def test_secrets_in_an_answer_are_not_stored(self):
         secret = "sk-" + "a1" * 12
         for event, code in (({**ANSWER, "result": f"key {secret}"}, 0), ({**ERROR, "result": f"key {secret}"}, 1),
                             ({**ERROR, "result": f"usage limit, key {secret}"}, 1)):
             with self.subTest(event=event):
+                self.forget_account()
                 self.launch(printing(event, code=code))
                 self.assertIn(b"[REDACTED]", self.path.read_bytes())
                 self.assertNotIn(secret.encode(), self.path.read_bytes())
@@ -791,7 +807,7 @@ class RunTest(RealCase):
     def test_cancelled_after_the_run(self):
         """While the answer is read and just before it is stored. The cancellation stands."""
         for owner, method in ((FakeClaude, "interpret"), (Store, "_finish"), (Store, "pause")):
-            for answer in (ANSWER, ERROR):
+            for answer in (ANSWER,) if method == "_finish" else (ANSWER, ERROR):  # an error is stored as a pause
                 self.new_database()
                 self.forget_account()
                 task, original = self.new_task(), getattr(owner, method)
@@ -1146,8 +1162,11 @@ class RunTest(RealCase):
         """A named Windows object is gone once nobody uses it, so only files and journals are left."""
         process.RUN_NAME = f"Local\\ATM-test-{uuid.uuid4()}"  # restored by setUp's cleanup
 
-    def test_lost_limit_blocks_a_fresh_process_that_opens_another_database(self):
-        """R69 H1: no file can be written, all processes end, and the other database is opened first."""
+    def child(self, code: str, *arguments: object) -> subprocess.Popen:
+        """Another ATM process, with a database of its own (the first argument) and the same account.
+
+        `attempt` prints why a launch is refused, or "admitted" if it reaches the point where a program would start.
+        """
         prelude = f"""
 import sqlite3, sys
 from contextlib import nullcontext
@@ -1158,68 +1177,228 @@ from atm_proto import process, real
 from atm_proto.models import Availability, Quota, Role
 from atm_proto.store import Store
 from tests.test_real import FakeClaude, RunTest
-process.REAL_LAUNCHES_AVAILABLE, process.RUN_NAME = True, {f"Local{chr(92)}ATM-test-{uuid.uuid4()}"!r}
+process.REAL_LAUNCHES_AVAILABLE, process.RUN_NAME = True, {process.RUN_NAME!r}
 real.SANDBOX_ROOT = Path({str(self.root)!r})
-store = Store(Path(sys.argv[1]))
-dispatcher = real.RealDispatcher(store, [FakeClaude()])
+store, case = Store(Path(sys.argv[1])), RunTest()
+def quota(availability):
+    return Quota(availability, datetime.now(timezone.utc), "test")
+def attempt():
+    task = store.create_task("Task", "Synthetic", Role.CLAUDE).id
+    with mock.patch.object(real, "run_process", side_effect=process.NotStarted("admitted")):
+        try:
+            dispatcher.launch(task, dispatcher.issue_ticket(task, Role.CLAUDE, True))
+            print(store.events(task)[-1].details["cause"], flush=True)
+        except process.LaunchBlocked as error:
+            print(error, flush=True)
 """
-        report = """
-case = RunTest()
+        program = subprocess.Popen([sys.executable, "-B", "-c", prelude + code, *map(str, arguments)],
+                                   cwd=Path(real.__file__).parents[1], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        self.addCleanup(program.communicate)
+        self.addCleanup(program.kill)
+        return program
+
+    def answer(self, code: str, *arguments: object) -> str:
+        output, errors = self.child(code, *arguments).communicate(timeout=60)
+        self.assertEqual(errors, "")
+        return output.strip()
+
+    def test_lost_limit_blocks_a_fresh_process_that_opens_another_database(self):
+        """R69 H1: no file can be written, all processes end, and the other database is opened first."""
+        opened = "dispatcher = real.RealDispatcher(store, [FakeClaude()])\n"
+        report = opened + """
 case.establish_continuity()
-print("ready", flush=True)
+attempt()
 sys.stdin.readline()
 failing = mock.patch.object(Store, "_add_event", side_effect=sqlite3.OperationalError)
-quota = Quota(Availability.CONFIRMED_EXHAUSTED, datetime.now(timezone.utc), "test")
 try:
     with case.denied(), failing if sys.argv[2] == "lost" else nullcontext():
-        dispatcher.record_quota(Role.CLAUDE, quota)
+        dispatcher.record_quota(Role.CLAUDE, quota(Availability.CONFIRMED_EXHAUSTED))
     print("recorded", flush=True)
 except sqlite3.OperationalError:
     print("failed", flush=True)
 sys.stdin.readline()
 """
-        attempt = """
-task = store.create_task("Task", "Synthetic", Role.CLAUDE).id
-with mock.patch.object(real, "run_process", side_effect=process.NotStarted("admitted")):
-    try:
-        dispatcher.launch(task, dispatcher.issue_ticket(task, Role.CLAUDE, True))
-        print(store.events(task)[-1].details["cause"])
-    except process.LaunchBlocked as error:
-        print(error)
-"""
-        look = "print(dispatcher.quota(Role.CLAUDE).availability.value)"  # a refused launch would write a record
-        folder = Path(real.__file__).parents[1]
-
-        def run(code: str, *arguments: object) -> subprocess.Popen:
-            return subprocess.Popen([sys.executable, "-B", "-c", prelude + code, *map(str, arguments)], cwd=folder,
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-
-        def launch(path: Path, code: str = attempt) -> str:
-            output, errors = run(code, path).communicate(timeout=60)
-            self.assertEqual(errors, "")
-            return output.strip()
-
+        attempt = opened + "attempt()"
+        look = opened + "print(dispatcher.quota(Role.CLAUDE).availability.value)"  # a refused launch writes a record
         for journal, answer in (("kept", "recorded"), ("lost", "failed")):
             with self.subTest(journal=journal):
                 self.forget_account()
+                self.all_processes_ended()
                 first, second = (self.path.with_name(f"{journal}-{name}.db") for name in "ab")
-                self.assertEqual(launch(second), real.UNPROVEN)  # no process has ever established anything
-                with run(report, first, journal) as reporter:
-                    try:
-                        self.assertEqual(reporter.stdout.readline(), "ready\n")
-                        self.assertEqual(launch(second), "admitted")  # so nothing but the lost limit blocks it below
-                        reporter.stdin.write("\n")
-                        reporter.stdin.flush()
-                        self.assertEqual(reporter.stdout.readline(), f"{answer}\n")
-                        self.assertEqual(launch(second, look), "suspected_exhausted")
-                        self.assertEqual(list(self.root.glob("*.json")), [])
-                    finally:
-                        output, errors = reporter.communicate("\n", timeout=60)
-                        self.assertEqual((output, errors, reporter.returncode), ("", "", 0))
-                self.assertEqual(launch(second), real.UNPROVEN)
-                self.assertEqual(launch(self.path.with_name(f"{journal}-c.db")), real.UNPROVEN)
-                self.assertIn("confirmed_exhausted" if journal == "kept" else real.UNPROVEN, launch(first))
-                self.assertIn("exhausted" if journal == "kept" else real.UNPROVEN, launch(second))
+                self.assertEqual(self.answer(attempt, second), real.UNPROVEN)  # nothing has been established
+                with self.child(report, first, journal) as reporter:
+                    self.assertEqual(reporter.stdout.readline(), "admitted\n")  # so only the lost limit blocks it
+                    reporter.stdin.write("\n")
+                    reporter.stdin.flush()
+                    self.assertEqual(reporter.stdout.readline(), f"{answer}\n")
+                    self.assertEqual(self.answer(look, second), "suspected_exhausted")
+                    self.assertEqual(list(self.root.glob("*.json")), [])
+                    output, errors = reporter.communicate("\n", timeout=60)
+                    self.assertEqual((output, errors, reporter.returncode), ("", "", 0))
+                self.assertEqual(self.answer(attempt, second), real.UNPROVEN)
+                self.assertEqual(self.answer(attempt, self.path.with_name(f"{journal}-c.db")), real.UNPROVEN)
+                self.assertIn("confirmed_exhausted" if journal == "kept" else real.UNPROVEN,
+                              self.answer(attempt, first))
+                self.assertIn("exhausted" if journal == "kept" else real.UNPROVEN, self.answer(attempt, second))
+
+    # Answers each line it reads. An observation counts for one launch, so each launch gets a new one
+    OBSERVER = """
+case.establish_continuity()
+dispatcher = real.RealDispatcher(store, [FakeClaude()])
+for command in map(str.strip, sys.stdin):
+    if dispatcher.quota(Role.CLAUDE).availability not in real.BLOCKING:
+        dispatcher.record_quota(Role.CLAUDE, quota(Availability.AVAILABLE))
+    wait, unreadable = process.wait, process._events.get(f"{process.RUN_NAME}-{command}")
+    with mock.patch.object(process, "wait", lambda handle, time: 0xFFFFFFFF if handle == unreadable
+                           else wait(handle, time)):
+        print(dispatcher.quota(Role.CLAUDE).availability.value, process.continuous("claude"), flush=True)
+        attempt()
+"""
+
+    def ask(self, observer: subprocess.Popen, command: str = "") -> tuple[str, str]:
+        observer.stdin.write(f"{command}\n")
+        observer.stdin.flush()
+        return observer.stdout.readline().strip(), observer.stdout.readline().strip()
+
+    def test_reporter_that_can_change_nothing_leaves_no_other_process_eligible(self):
+        """R3 H1: both files and both events fail in one process while another one holds a fresh observation."""
+        report = """
+dispatcher, change = real.RealDispatcher(store, [FakeClaude()]), process.change_event
+tried = []
+def refusing(function, name):
+    tried.append((function, name.removeprefix(process.RUN_NAME)))
+    return False
+failing = mock.patch.object(Store, "_add_event", side_effect=sqlite3.OperationalError)
+guard = mock.patch.object(process, "account_guard", side_effect=OSError("no guard"))
+with case.denied(), mock.patch.object(process, "change_event", refusing), \\
+        failing if sys.argv[2] == "lost" else nullcontext(), guard if sys.argv[3] == "True" else nullcontext():
+    try:
+        dispatcher.record_quota(Role.CLAUDE, quota(Availability.CONFIRMED_EXHAUSTED))
+        print("acknowledged", flush=True)
+    except real.NotShared:
+        print("not shared", flush=True)
+assert set(tried) == {("ResetEvent", "-continuity-claude"), ("SetEvent", "-unrecorded-claude")}, tried
+print(dispatcher.quota(Role.CLAUDE).availability.value, flush=True)
+sys.stdin.readline()
+"""
+        fresh = "dispatcher = real.RealDispatcher(store, [FakeClaude()]); attempt()"
+        for journal, no_guard in (("kept", False), ("lost", False), ("kept", True)):
+            with self.subTest(journal=journal, no_guard=no_guard):
+                self.forget_account()
+                self.all_processes_ended()
+                first, second, third = (self.path.with_name(f"{journal}-{no_guard}-{name}.db") for name in "abc")
+                with self.child(self.OBSERVER, second) as observer:
+                    self.assertEqual(self.ask(observer), ("available True", "admitted"))
+                    with self.child(report, first, journal, no_guard) as reporter:
+                        self.assertEqual(reporter.stdout.readline(), "not shared\n")
+                        self.assertEqual(reporter.stdout.readline(), "confirmed_exhausted\n")
+                        self.assertEqual(list(self.root.glob("*.json")), [])  # so no file told the observer
+                        self.assertEqual(self.ask(observer), ("unknown False", real.UNPROVEN))
+                        self.assertEqual(reporter.communicate("\n", timeout=60), ("", ""))
+                    self.assertEqual(self.ask(observer), ("unknown False", real.UNPROVEN))  # the reporter has ended
+                    self.assertEqual(self.answer(fresh, third), real.UNPROVEN)
+                    self.assertEqual(observer.communicate(timeout=60), ("", ""))
+                self.assertEqual(self.answer(fresh, second), real.UNPROVEN)  # after all processes have ended
+                if journal == "kept":
+                    self.assertIn("confirmed_exhausted", self.answer(fresh, first))
+                    self.assertIn("confirmed_exhausted", self.answer(fresh, third))  # restored from that journal
+
+    def test_failed_read_of_any_shared_event_blocks_a_running_process(self):
+        """R3 H1: Windows answers WAIT_FAILED for one event in a process that could launch otherwise."""
+        with self.child(self.OBSERVER, self.path.with_name("reader.db")) as observer:
+            for name, state in (("continuity-claude", "unknown False"), ("several", "unknown False"),
+                                ("unrecorded-claude", "suspected_exhausted False")):  # last, because it stays blocked
+                with self.subTest(event=name):
+                    self.assertEqual(self.ask(observer), ("available True", "admitted"))
+                    availability, reasons = self.ask(observer, name)
+                    self.assertEqual(availability, state)
+                    self.assertIn(real.UNPROVEN, reasons)
+            self.assertEqual(observer.communicate(timeout=60), ("", ""))
+
+    def test_only_two_answers_of_a_wait_are_understood(self):
+        event = process.shared_event(f"{process.RUN_NAME}-unrecorded-claude")
+        dispatcher = self.dispatcher()
+        for result in (0xFFFFFFFF, process.WAIT_ABANDONED, 1, 0x101, 0xC0):
+            with self.subTest(result=result), mock.patch.object(process, "wait", return_value=result):
+                with self.assertRaisesRegex(OSError, "could not be read"):
+                    process.is_set(event)
+                self.assertFalse(process.continuous("claude"))
+                with self.assertRaises(OSError):
+                    process.latch("claude")
+                self.assertIs(dispatcher.quota(Role.CLAUDE).availability, Availability.SUSPECTED_EXHAUSTED)
+        for result, expected in ((0, True), (0x102, False)):
+            with mock.patch.object(process, "wait", return_value=result):
+                self.assertIs(process.is_set(event), expected)
+        for result, error in ((0x102, TimeoutError), (0xFFFFFFFF, OSError), (1, OSError)):
+            with self.subTest(guard=result), mock.patch.object(process, "wait", return_value=result), \
+                    self.assertRaises(OSError) as caught, process.account_guard():
+                self.fail("the guard was not taken")
+            self.assertIs(type(caught.exception), error)
+        with mock.patch.object(process, "wait", return_value=0xFFFFFFFF), self.assertRaises(OSError):
+            process.wait_for_handoff()  # and does not try for ever
+
+    def test_process_that_cannot_announce_itself_can_do_nothing(self):
+        """Then it cannot report a limit either, so the process that runs already may rely on its proof."""
+        code = """
+for name, broken in (("change_event", lambda function, name: False), ("wait", lambda handle, time: 0xFFFFFFFF),
+                     ("shared_event", mock.Mock(side_effect=OSError("refused")))):
+    with mock.patch.object(process, name, broken):
+        try:
+            real.RealDispatcher(store)
+            print("opened")
+        except process.LaunchBlocked:
+            print("refused")
+"""
+        with self.child(self.OBSERVER, self.path.with_name("one.db")) as observer:
+            self.assertEqual(self.ask(observer), ("available True", "admitted"))
+            self.assertEqual(self.answer(code, self.path.with_name("two.db")).split(), ["refused"] * 3)
+            self.assertEqual(self.ask(observer), ("available True", "admitted"))
+            self.assertEqual(self.answer("real.RealDispatcher(store)", self.path.with_name("two.db")), "")
+            self.assertEqual(self.ask(observer), ("unknown False", real.UNPROVEN))
+            self.assertEqual(observer.communicate(timeout=60), ("", ""))
+
+    def test_proof_does_not_outlive_the_process_that_used_atm_first(self):
+        """The one that established it still runs, but has only opened the event and never used ATM."""
+        attempt = "dispatcher = real.RealDispatcher(store, [FakeClaude()]); attempt()"
+        with self.child("case.establish_continuity(); print('set', flush=True); sys.stdin.readline()",
+                        self.path.with_name("holder.db")) as holder:
+            self.assertEqual(holder.stdout.readline(), "set\n")
+            self.assertEqual(self.answer(attempt, self.path.with_name("one.db")), "admitted")
+            self.assertEqual(self.answer(attempt, self.path.with_name("two.db")), real.UNPROVEN)
+            self.assertEqual(holder.communicate("\n", timeout=60), ("", ""))
+
+    def test_unshared_limit_of_a_run_or_a_recovery_is_reported(self):
+        """The caller gets an error, after everything that could be written was written."""
+        for output, reason in ((lines(REJECTED), PauseReason.CONFIRMED_EXHAUSTED), (b"", PauseReason.INTERRUPTED)):
+            for claim in (True, False):
+                with self.subTest(reason=reason, claim=claim):
+                    self.all_processes_ended()
+                    self.establish_continuity()
+                    self.new_database()
+                    self.forget_account()
+                    task = self.new_task()
+
+                    def ending(*arguments):
+                        if not claim:
+                            self.forget_account()
+                        broken.enter_context(self.denied())
+                        broken.enter_context(mock.patch.object(process, "change_event", return_value=False))
+                        return process.Finished(1, output)
+
+                    with contextlib.ExitStack() as broken, mock.patch.object(real, "run_process", side_effect=ending):
+                        # The record made before the start blocks the other databases, as long as it is there
+                        with contextlib.nullcontext() if claim else self.assertRaises(real.NotShared):
+                            self.start(self.dispatcher(), task)
+                    self.assertIs(self.store.get_task(task).pause_reason, reason)
+                    self.check_file()
+        task = self.new_task()
+        self.store._start(task, {"agent": "claude", "emulated": False})
+        with self.denied(), mock.patch.object(process, "change_event", return_value=False), \
+                self.assertRaises(real.NotShared):
+            self.dispatcher().recover(task)
+        self.assertIs(self.store.get_task(task).pause_reason, PauseReason.INTERRUPTED)
+        self.assertIs(RealDispatcher(self.store).quota(Role.CLAUDE).availability, Availability.SUSPECTED_EXHAUSTED)
 
     def test_continuity_is_checked_at_every_step(self):
         marker = self.path.with_name("ran")
@@ -1306,6 +1485,8 @@ print("returned", flush=True)
         self.assertEqual(reporters.pop().communicate(timeout=60), ("returned\n", ""))
         self.assert_exhausted()
 
+        self.all_processes_ended()  # another process has used ATM, and that alone withdraws the proof
+        self.establish_continuity()
         self.new_database()
         self.forget_account()
 
@@ -1336,7 +1517,7 @@ print("returned", flush=True)
             return process.Finished(1, b"", "cancelled")
 
         ends = {"success": (lambda task: process.Finished(0, lines(ANSWER)), Status.COMPLETED),
-                "failure": (lambda task: process.Finished(1, lines(ERROR)), Status.FAILED),
+                "failure": (lambda task: process.Finished(1, lines(ERROR)), Status.PAUSED),
                 "interruption": (lambda task: process.Finished(1, b"", "timeout"), Status.PAUSED),
                 "cancellation": (cancelled, Status.CANCELLED)}
         for name, (end, status) in ends.items():
@@ -1444,8 +1625,9 @@ print("returned", flush=True)
                 self.assertFalse(process.is_set(process.shared_event(f"{process.RUN_NAME}-continuity-{role.value}")))
         source = {path.name: path.read_text("utf-8") for path in Path(real.__file__).parent.glob("*.py")}
         self.assertEqual({name: text.count('"SetEvent"') for name, text in source.items() if "SetEvent" in text},
-                         {"process.py": 1})
+                         {"process.py": 2})  # what blocks: a lost limit, and a second process
         self.assertIn('change_event("SetEvent", name)]', source["process.py"])
+        self.assertIn('change_event("SetEvent", several)', source["process.py"])
         self.assertEqual({name: text.count("run_process(") for name, text in source.items() if "run_process(" in text},
                          {"process.py": 1, "real.py": 1})  # its definition, and the one call behind both gates
         self.assertEqual([name for name, text in source.items() if "Popen(" in text], ["process.py"])
@@ -1819,11 +2001,27 @@ class AdapterTest(unittest.TestCase):
                 with self.subTest(events=events, code=code):
                     normal = ClaudeCode().interpret(code, lines(*events))
                     stopped = ClaudeCode().interpret_stopped("timeout", code, lines(*events), False)
-                    self.assertNotIn(stopped.kind, (Kind.SUCCESS, Kind.FAILURE))
+                    self.assertIsNot(stopped.kind, Kind.SUCCESS)
                     self.assertEqual(normal.unresolved, normal.kind is Kind.AMBIGUOUS)
                     self.assertEqual(stopped.unresolved, normal.unresolved)
                     self.assertTrue(ClaudeCode().interpret_stopped("x", code, lines(*events), True).unresolved
                                     or events[0] is REJECTED)
+
+    def test_only_one_combination_is_a_complete_answer(self):
+        """R3 M1: every other combination of the fields that say how a run ended leaves the quota unresolved."""
+        for code in (0, 1, -1, None):
+            for failed in (False, True):
+                for subtype in ("success", "error_max_turns", "error_during_execution", "other"):
+                    for change in ({}, {"errors": ["x"]}, {"api_error_status": 500}, {"terminal_reason": "aborted"},
+                                   {"stop_reason": "max_tokens"}):
+                        for events in ((), (ALLOWED,), ({"type": "error"},), ({"type": "assistant"},)):
+                            result = {**ANSWER, "is_error": failed, "subtype": subtype, **change}
+                            with self.subTest(code=code, result=result, events=events):
+                                outcome = ClaudeCode().interpret(code, lines(*events, result))
+                                complete = (code, failed, subtype, change) == (0, False, "success", {}) and (
+                                    {"type": "error"} not in events)
+                                self.assertEqual((outcome.kind, outcome.unresolved), (
+                                    Kind.SUCCESS if complete else Kind.AMBIGUOUS, not complete))
 
     def test_unknown_records_are_refused(self):
         """R69 H4: a record or field that no material of this project describes."""
@@ -1980,7 +2178,8 @@ class AdapterTest(unittest.TestCase):
                                    (0, (answer, error, done), ambiguous), (1, (failed, failed), ambiguous),
                                    (1, (error,), ambiguous), (0, (failed,), ambiguous), (0, (), ambiguous),
                                    (0, ({"type": "item.completed"}, answer, done), ambiguous),
-                                   (1, (failed,), Kind.FAILURE), (1, (error, failed), Kind.FAILURE),
+                                   (1, (failed,), ambiguous), (1, (error, failed), ambiguous),
+                                   (1, (answer, failed), ambiguous), (1, ({"type": "turn.failed"},), ambiguous),
                                    (1, (limited,), limit), (1, (limited, failed), limit),
                                    (0, (limited, answer, done), limit), (0, (answer, done, limited), limit)):
             with self.subTest(events=events, code=code):
