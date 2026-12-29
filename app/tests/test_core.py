@@ -14,10 +14,11 @@ from pathlib import Path
 from unittest import mock
 
 from atm_app import store as storage
-from atm_app.model import SIMULATED, TRANSITIONS, InvalidTransition, Status
+from atm_app.model import SIMULATED, TRANSITIONS, InvalidTransition, State, Status
 from atm_app.service import Service
 from atm_app.simulator import ClaudeSimulator
-from atm_app.store import SCHEMA, SIDECARS, DamagedDatabase, NeedsRecovery, Store, create_database, recover_database
+from atm_app.store import (SCHEMA, SCHEMA_V1, SIDECARS, DamagedDatabase, NeedsMigration, NeedsRecovery, OpenOperation,
+                           Store, create_database, migrate_database, recover_database)
 
 APP = Path(__file__).resolve().parent.parent
 
@@ -75,16 +76,22 @@ class CoreCase(unittest.TestCase):
     def raw(self, *statements: str) -> None:
         """Change the database file directly, like another program that uses SQLite."""
         db = sqlite3.connect(self.path)
-        for statement in statements:
-            db.execute(statement)
-        db.commit()
-        db.close()
+        try:
+            for statement in statements:
+                db.execute(statement)
+            db.commit()
+        finally:
+            db.close()
 
+    def leave_running(self, task: int) -> None:
+        """As after a crash during a simulation, when the user has already had its outcome closed."""
+        self.store.change(task, Status.RUNNING, "test")
+        self.store.settle()
 
     def corrupt(self, *statements: str) -> None:
         """Change the file behind ATM's back and put the history triggers back, so that only the data is wrong."""
         triggers = [sql for sql in SCHEMA if "TRIGGER" in sql]
-        self.raw("PRAGMA ignore_check_constraints = ON", *(f"DROP TRIGGER {sql.split()[2]}" for sql in triggers),
+        self.raw("PRAGMA ignore_check_constraints = ON", "BEGIN", *(f"DROP TRIGGER {sql.split()[2]}" for sql in triggers),
                  *statements, *triggers)
 
 
@@ -158,6 +165,7 @@ class TransitionTest(CoreCase):
         for start, route in self.ROUTES.items():
             for target in Status:
                 with self.subTest(start=start.value, target=target.value):
+                    self.store.settle()
                     task = self.new_task(f"{start.value} {target.value}")
                     for step in route:
                         self.move(task, step)
@@ -234,7 +242,7 @@ class FailureTest(CoreCase):
         with mock.patch.object(self.store, "change", side_effect=broken), \
                 self.assertRaises(sqlite3.OperationalError) as caught:
             self.service.simulate(task)
-        self.assertEqual(caught.exception.__notes__, ["Запуск симуляции записан, но её итог не сохранён"])
+        self.assertEqual(caught.exception.__notes__, ["Запуск симуляции записан, но запись её итога не подтверждена"])
 
     def test_killed_application_leaves_the_task_running_until_the_user_decides(self):
         task = self.assigned()
@@ -249,6 +257,12 @@ class FailureTest(CoreCase):
         self.assertIs(self.store.task(task).status, Status.RUNNING)
         with self.assertRaises(InvalidTransition):
             self.service.simulate(task)
+        with self.assertRaises(OpenOperation):  # its outcome may still be on the way, as far as the database knows
+            self.service.mark_interrupted(task)
+        (outcome,) = [each for each in self.store.snapshot().operations if not each.settled]
+        self.store.adopt(outcome)
+        self.store.settle()
+        self.assertIs(self.store.recent[outcome.token].state, State.ABANDONED)
         self.assertIs(self.service.mark_interrupted(task).status, Status.INTERRUPTED)
         self.assertIsNone(self.store.task(task).result)
 
@@ -262,12 +276,14 @@ class DatabaseTest(CoreCase):
                 self.store._db.execute(sql)
 
     def test_database_refuses_an_unmarked_or_missing_result(self):
-        task = self.assigned()
-        self.store.change(task, Status.RUNNING, "test")
         for result in (None, "real work"):
-            with self.subTest(result=result), self.assertRaises(sqlite3.IntegrityError):
-                self.store.change(task, Status.COMPLETED, "test", result=result)
-        self.assertIs(self.store.task(task).status, Status.RUNNING)
+            with self.subTest(result=result):
+                task = self.new_task(str(result))
+                self.service.assign(task)
+                self.store.change(task, Status.RUNNING, "test")
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.store.change(task, Status.COMPLETED, "test", result=result)
+                self.assertIs(self.store.task(task).status, Status.RUNNING)
 
     def test_foreign_files_are_refused_and_not_changed(self):
         text, foreign = self.path.with_name("text.db"), self.path.with_name("foreign.db")
@@ -284,14 +300,16 @@ class DatabaseTest(CoreCase):
                 self.assertEqual(path.read_bytes(), before)
 
     def test_changed_databases_are_refused(self):
-        for name, statement in (("version", "PRAGMA user_version = 2"), ("schema", "DROP TRIGGER events_no_delete"),
+        for name, statement in (("version", "PRAGMA user_version = 3"), ("schema", "DROP TRIGGER events_no_delete"),
+                                ("schema of operations", "DROP TRIGGER events_insert_in_operation"),
+                                ("index", "DROP INDEX operations_one_intent"),
                                 ("history", "UPDATE tasks SET status = 'assigned', assignee = 'x'")):
             with self.subTest(name):
                 self.path = self.path.with_name(f"{name}.db")
                 self.reopen()
                 self.new_task()
                 self.store.close()
-                self.raw(statement)
+                (self.corrupt if name == "history" else self.raw)(statement)
                 with self.assertRaises(ValueError):
                     Store(self.path)
 
@@ -349,6 +367,9 @@ class SnapshotTest(CoreCase):
         self.assertEqual(attempts, ["database is locked"])
         self.assertIs(shown.task.status, Status.ASSIGNED)
         self.assertIs(shown.events[-1].to_status, Status.ASSIGNED)
+        with self.assertRaises(OpenOperation):  # its intent was refused at COMMIT and has not been settled yet
+            Service(other).simulate(task)
+        other.settle()
         Service(other).simulate(task)
         shown = self.store.snapshot(1, task)
         self.assertIs(shown.task.status, Status.COMPLETED)
@@ -386,7 +407,10 @@ class HistoryTest(CoreCase):
         with mock.patch.object(self.store, "_add_event", late_error), self.assertRaises(sqlite3.OperationalError):
             self.store.create_task(1, "rolled back", "")
         theirs.assign(2), mine.simulate(3)
-        other.change(2, Status.RUNNING, "test"), mine.mark_interrupted(2)
+        other.change(2, Status.RUNNING, "test")
+        with self.assertRaises(OpenOperation):  # the outcome belongs to the window that has started the simulation
+            mine.mark_interrupted(2)
+        other.settle(), mine.mark_interrupted(2)
         other.close()
 
     def test_transitions_match_an_independent_list(self):
@@ -408,6 +432,7 @@ class HistoryTest(CoreCase):
             task = self.new_task(str(number))
             for step in route:
                 TransitionTest.move(self, task, step)
+            self.store.settle()
         self.reopen()
         self.assertEqual([self.store.task(number + 1).status for number in range(6)], list(TransitionTest.ROUTES))
 
@@ -422,6 +447,9 @@ class HistoryTest(CoreCase):
         db = sqlite3.connect(path)
         db.executescript((Path(__file__).parent / "t1_database.sql").read_text(encoding="utf-8"))
         db.close()
+        with self.assertRaises(NeedsMigration):
+            Store(path)
+        migrate_database(path)
         store = Store(path)
         self.addCleanup(store.close)
         self.assertEqual([task.status.value for project in store.projects() for task in store.tasks(project.id)],
@@ -469,11 +497,8 @@ class HistoryTest(CoreCase):
 
     def test_history_corrupted_while_open_is_not_shown(self):
         task = self.assigned()
-        db = sqlite3.connect(self.path)
-        db.execute("INSERT INTO events(task_id, at, from_status, to_status, note)"
-                   " SELECT task_id, at, 'running', to_status, 'x' FROM events WHERE id = 2")
-        db.commit()
-        db.close()
+        self.corrupt("INSERT INTO events(task_id, at, from_status, to_status, note)"
+                     " SELECT task_id, at, 'running', to_status, 'x' FROM events WHERE id = 2")
         with self.assertRaisesRegex(DamagedDatabase, "повреждены"):
             self.store.snapshot(1, task)
 
@@ -488,7 +513,7 @@ class IntegrityTest(CoreCase):
         self.store.create_project("П")
         for number in range(3):
             self.store.create_task(1, str(number), "")
-        self.service.assign(2), self.service.assign(3), self.store.change(3, Status.RUNNING, "test")
+        self.service.assign(2), self.service.assign(3), self.leave_running(3)
         self.store.create_task(1, "victim", "")
 
     def writes(self) -> dict:
@@ -497,8 +522,6 @@ class IntegrityTest(CoreCase):
             "task": lambda: self.store.create_task(1, "Новая", ""),
             "assign": lambda: self.service.assign(1),
             "start": lambda: self.service.simulate(2),
-            "complete": lambda: self.store.change(3, Status.COMPLETED, "test", result=SIMULATED),
-            "fail": lambda: self.store.change(3, Status.FAILED, "test", error="e"),
             "interrupt": lambda: self.service.mark_interrupted(3),
         }
 
@@ -544,21 +567,18 @@ class IntegrityTest(CoreCase):
                         case.corrupt("UPDATE events SET from_status = 'running' WHERE task_id = 4")
                         return super().run(task)
 
-                committed = []
                 self.service = Service(self.store, Damaging(outcome))
-                self.service.committed = lambda task: committed.append(task.status)
+                self.store.forget_settled()
                 kind = KeyboardInterrupt if name == "ctrl-c" else DamagedDatabase
                 with self.assertRaises(kind) as caught:
                     self.service.simulate(2)
-                self.assertIn("Запуск симуляции записан", caught.exception.__notes__[0])
-                self.assertEqual(committed, [Status.RUNNING])
+                self.assertIn("Запуск симуляции записан", caught.exception.__notes__[-1])
+                self.assertEqual([each.state for each in self.store.recent.values()], [State.APPLIED, State.INTENT])
                 self.assertEqual(self.path_of(2), ["created", "assigned", "running"])
 
     def test_whole_database_is_checked_under_the_write_lock_before_the_first_change(self):
         self.prepare()
         for name, write in self.writes().items():
-            if name in ("fail", "interrupt"):
-                continue  # task 3 is already finished by then; they use the same method as "complete"
             with self.subTest(name):
                 statements = []
                 self.store._db.set_trace_callback(statements.append)
@@ -586,26 +606,7 @@ class IntegrityTest(CoreCase):
 
         with mock.patch.object(storage, "check_database", checked):
             self.service.assign(1)
-        self.assertEqual(attempts, ["database is locked"])
-
-    def test_commit_that_ends_with_an_unknown_outcome_is_not_called_unsaved(self):
-        real = self.store._db
-
-        class Broken:
-            def __getattr__(self, name):
-                return getattr(real, name)
-
-            def execute(self, sql, *values):
-                result = real.execute(sql, *values)
-                if sql == "COMMIT":
-                    raise sqlite3.OperationalError("disk I/O error")
-                return result
-
-        self.store._db = Broken()
-        with self.assertRaises(sqlite3.OperationalError) as caught:
-            self.store.create_project("П")
-        self.store._db = real
-        self.assertEqual(caught.exception.__notes__, ["неизвестно, сохранено ли действие"])
+        self.assertEqual(attempts, ["database is locked"] * 2)
 
 
 class DiagnosticsTest(CoreCase):
@@ -689,8 +690,14 @@ class FileCase(CoreCase):
                 "db.execute('PRAGMA cache_size = 2')\n"
                 "db.execute('PRAGMA journal_mode = ' + sys.argv[2])\n"
                 "db.execute('BEGIN IMMEDIATE')\n"
+                "db.execute('PRAGMA user_version = 2')\n"  # puts page 1 in the journal, as every real COMMIT does
                 "for i in range(400):\n"
-                "    db.execute('INSERT INTO projects(name, created_at) VALUES(?, ?)', (f'{i}' + 'y' * 900, 'x'))\n"
+                "    db.execute('INSERT INTO operations(token, kind, subject, state) VALUES(?, ?, ?, ?)',\n"
+                "               (f'{i:032x}', 'project', str(i), 'intent'))\n"
+                "    new = db.execute('INSERT INTO projects(name, created_at) VALUES(?, ?)',\n"
+                "                     (f'{i}' + 'y' * 900, 'x')).lastrowid\n"
+                "    db.execute('UPDATE operations SET state = ?, project_id = ? WHERE token = ?',\n"
+                "               ('applied', new, f'{i:032x}'))\n"
                 "if sys.argv[2] == 'wal': db.execute('COMMIT')\n"
                 "os._exit(7)")
         ended = subprocess.run([sys.executable, "-B", "-c", code, str(path), mode], timeout=60)
@@ -860,8 +867,8 @@ class OpeningTest(FileCase):
 
         cases = {
             "foreign database": self.foreign(),
-            "ATM's tables and version without its mark": self.foreign("PRAGMA user_version = 1", *SCHEMA),
-            "version 0": patched(60, bytes(4)), "version 2": patched(60, bytes([0, 0, 0, 2])),
+            "ATM's tables and version without its mark": self.foreign("PRAGMA user_version = 1", *SCHEMA_V1),
+            "version 0": patched(60, bytes(4)), "version 3": patched(60, bytes([0, 0, 0, 3])),
             "huge version": patched(60, b"\xff" * 4),
             "short": good[:99], "one byte": b"S", "wrong beginning": patched(0, b"sqlite"),
             "text": b"not a database " * 1000, "page size 0": patched(16, bytes(2)),
@@ -1234,9 +1241,11 @@ class PlaceTest(FileCase):
 class BoundaryTest(unittest.TestCase):
     def test_application_imports_no_network_process_or_thread_modules(self):
         """A new import must be added here on purpose."""
-        allowed = {"argparse", "collections", "contextlib", "ctypes", "dataclasses", "datetime", "enum", "os",
-                   "pathlib", "secrets", "sqlite3", "stat", "sys", "tempfile", "time", "tkinter", "traceback", "typing"}
-        files = {"fstat", "fsync", "geteuid", "link", "lstat", "major", "minor", "path", "stat"}  # nothing can start
+        allowed = {"argparse", "collections", "contextlib", "ctypes", "dataclasses", "datetime", "enum",
+                   "msvcrt", "os", "pathlib", "secrets", "sqlite3", "stat", "sys", "tempfile", "time", "tkinter", "traceback", "typing"}
+        files = {"close", "fstat", "fsync", "geteuid", "link", "lstat", "major", "minor", "open", "path", "stat",
+                 "stat_result", "O_CLOEXEC", "O_CREAT", "O_DIRECTORY", "O_EXCL", "O_NOFOLLOW", "O_RDONLY",
+                 "O_WRONLY"}  # nothing can start
         for path in (APP / "atm_app").glob("*.py"):
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 names = [alias.name for alias in node.names] if isinstance(node, ast.Import) else (

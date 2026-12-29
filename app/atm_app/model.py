@@ -25,6 +25,34 @@ TRANSITIONS: dict[Status, frozenset[Status]] = {
 }
 
 
+class Kind(Enum):
+    """What the user asked for. The outcome of a simulation is an operation of its own, recorded with its start."""
+    PROJECT = "project"
+    TASK = "task"
+    ASSIGN = "assign"
+    START = "start"
+    OUTCOME = "outcome"
+    INTERRUPT = "interrupt"
+
+
+class State(Enum):
+    """An operation is recorded as an intent before anything is changed. The other two states are final."""
+    INTENT = "intent"
+    APPLIED = "applied"
+    ABANDONED = "abandoned"
+
+
+# The only statuses that an applied operation can have given to its task
+RESULTS: dict[Kind, frozenset[Status]] = {
+    Kind.PROJECT: frozenset(),
+    Kind.TASK: frozenset({Status.CREATED}),
+    Kind.ASSIGN: frozenset({Status.ASSIGNED}),
+    Kind.START: frozenset({Status.RUNNING}),
+    Kind.OUTCOME: TRANSITIONS[Status.RUNNING],
+    Kind.INTERRUPT: frozenset({Status.INTERRUPTED}),
+}
+
+
 class InvalidTransition(Exception):
     """The requested status change is not allowed from the current status."""
 
@@ -61,6 +89,23 @@ class Event:
 
 
 @dataclass(frozen=True)
+class Operation:
+    """One request to change the database, known by its random token and never by its text or time."""
+    token: str
+    kind: Kind
+    subject: str
+    state: State | None  # None: this window has sent COMMIT and does not know how it ended
+    project_id: int | None = None
+    task_id: int | None = None
+    event_id: int | None = None
+    result: Status | None = None  # what an applied operation has made of the task
+
+    @property
+    def settled(self) -> bool:
+        return self.state in (State.APPLIED, State.ABANDONED)
+
+
+@dataclass(frozen=True)
 class Snapshot:
     """What the window shows at one moment: all projects, and the selected project and task if they exist."""
     projects: list[Project]
@@ -68,3 +113,4 @@ class Snapshot:
     tasks: list[Task]
     task: Task | None
     events: list[Event]
+    operations: list[Operation]  # open, or not yet acknowledged by a window that has shown them
