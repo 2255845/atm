@@ -94,11 +94,13 @@ class Operation:
     token: str
     kind: Kind
     subject: str
-    state: State | None  # None: this window has sent COMMIT and does not know how it ended
+    state: State | None  # None: this window has sent a COMMIT and does not know how it ended
     project_id: int | None = None
     task_id: int | None = None
     event_id: int | None = None
     result: Status | None = None  # what an applied operation has made of the task
+    # Known only to the window that made it. False: the change itself was never sent, whatever became of the intent
+    sent: bool = True
 
     @property
     def settled(self) -> bool:

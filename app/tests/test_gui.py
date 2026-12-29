@@ -41,8 +41,8 @@ class WindowCase(unittest.TestCase):
         errors.__enter__()
         self.addCleanup(errors.__exit__, None, None, None)
 
-    def start(self, scaling: float | None = None) -> None:
-        """Start the application, closing the previous window first."""
+    def start(self, scaling: float | None = None, mapped: bool = False) -> None:
+        """Start the application, closing the previous window first. mapped: the empty window is on the screen before."""
         if self.app:
             self.app.close()
         try:
@@ -54,6 +54,8 @@ class WindowCase(unittest.TestCase):
             for name in font.names(root):  # the standard fonts were measured before the scaling was changed
                 named = font.nametofont(name, root)
                 named.configure(size=named.cget("size"))
+        if mapped:
+            root.update()
         self.app = gui.App(root, Service(Store(self.path)), self.path)
         root.update()
 
@@ -858,9 +860,14 @@ class UncertainTest(ActionCase):
                     self.assertTrue(self.app.locked)
                     self.check_added(before, self.added(action, last))
                     text = self.feedback()
+                    self.assertIn("Не повторяйте это действие, в том числе в другом окне", text)
+                    self.assertTrue(self.app.report.saved)  # so that a notice can be written
+                    self.assertNotIn("ОШИБКА", text)
                     if max(faults) > 1:
-                        self.assertRegex(text, r"НЕИЗВЕСТНО, сохранено ли: .*\. Не повторяйте это действие, в том числе")
+                        self.assertRegex(text, r"НЕИЗВЕСТНО, сохранено ли: .*\. Не повторяйте это действие")
                         self.assertNotIn("не сохранено", text)
+                    else:  # C2R1-01: the change was not sent, but nobody knows whether the intent is there
+                        self.assertRegex(text, r"^НЕИЗВЕСТНО, записано ли намерение: .*Само изменение не начиналось")
                     if max(faults) == 3:
                         self.assertRegex(text, r"^СОХРАНЕНО: запуск задачи #\d+\. НЕИЗВЕСТНО, сохранено ли: итог")
                     self.try_everything(button, handler)
@@ -872,6 +879,153 @@ class UncertainTest(ActionCase):
             self.check_added(before, self.added(action, last))
 
         self.each(body)
+
+    def test_rolled_back_change_with_an_open_intent_is_not_called_finished(self):
+        """The change is known to be undone, but the intent is still open."""
+        button, _, _ = self.prepare("task")
+        self.fill("task")
+        before = self.counts()
+        with mock.patch.object(self.app.store, "_add_event", side_effect=sqlite3.OperationalError("disk I/O error")), \
+                mock.patch.object(self.app.store, "settle", side_effect=sqlite3.OperationalError("still broken")):
+            self.click(button)
+            self.assertTrue(self.app.locked)
+            self.assertRegex(self.feedback(), "^НЕ ЗАВЕРШЕНО: создание задачи.*Изменение не сохранено, но операция ещё "
+                                              "открыта. Не повторяйте")
+            self.try_everything(button, lambda: None)
+        self.click(self.app.refresh_button)
+        self.assertTrue(self.feedback().startswith("ОШИБКА: не сохранено"), self.feedback())
+        self.check_added(before, (0, 0, 0))
+        self.assertEqual(self.fields()[1], "Новая")
+
+    def test_unknown_first_commit_without_any_channel_and_after_a_restart(self):
+        """C2R1-01: both ends of the first COMMIT, a fence that fails again and again, and no Tk channel at all."""
+        for fault in ("saved", "lost"):
+            with self.subTest(fault):
+                button, handler, _ = self.prepare("task")
+                self.fill("task")
+                before = self.counts()
+                self.dialog.side_effect = self.inject
+                with self.broken([(self.app.feedback, "insert"), (self.app.root, "title")]):
+                    self.press(button, {1: fault, 2: "lost", 3: "lost", 4: "lost", 5: "lost"})
+                    self.assertTrue(self.app.locked)
+                self.dialog.side_effect = None
+                (notice,) = self.notices()
+                text = notice.read_text(encoding="utf-8")
+                self.assertRegex(text, r"(?m)^НЕИЗВЕСТНО, записано ли намерение \(само изменение не начиналось\): создание "
+                                       "задачи «Новая»")
+                self.assertIn("Не повторяйте", text)
+                notice.unlink()
+                handler()
+                self.check_added(before, (0, 0, 0))
+                self.start()  # the answer is in the database
+                self.check_added(before, (0, 0, 0))
+                self.assertEqual("НЕ ЗАВЕРШЕНО: создание задачи «Новая»" in self.feedback(), fault == "saved")
+                self.assertEqual(self.app.task_button.instate(["disabled"]), fault == "saved")
+                if fault == "saved":
+                    self.click(self.app.settle_button)
+                    self.assertIn("ОШИБКА: не сохранено", self.feedback())
+                self.assertFalse(self.app.locked)
+                self.fill("task")
+                self.click(self.app.task_button)
+                self.check_added(before, (0, 1, 1))
+
+    def leave_results(self, count: int = 5, intent: bool = True) -> list[str]:
+        """Finished projects that nobody has been told about, and one open task."""
+        self.app.close()
+        self.app = None
+        store = Store(self.path)
+        store.create_project("Известный")
+        store.acknowledge(list(store.recent))
+        names = [f"Проект №{number}" for number in range(count)]
+        for each in names:
+            store.create_project(each)
+        if intent:
+            store._intend(Kind.TASK, "Открытая", lambda: None, 1)
+        store.close()
+        return names
+
+    def flags(self) -> list[tuple[str, int]]:
+        with contextlib.closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT state, acknowledged FROM operations WHERE id > 1 ORDER BY id").fetchall()
+
+    def check_results(self, names: list[str]) -> None:
+        text = self.feedback()
+        for each in names:
+            self.assertRegex(text, f"(?m)^СОХРАНЕНО: проект #\\d+ создан: {each}$")
+        self.assertRegex(text, r"^Сообщений: 6\..*\nНЕ ЗАВЕРШЕНО: создание задачи «Открытая»")  # the open one is first
+
+    def test_every_result_is_shown_before_it_is_acknowledged(self):
+        """C2R1-03."""
+        names = self.leave_results()
+        self.start()
+        self.check_results(names)
+        self.assertEqual(self.flags(), [("applied", 1)] * 5 + [("intent", 0)])
+        self.app.projects.selection_set(self.app.projects.get_children()[0])
+        self.app.root.update()  # Tk asks for a refresh by itself, and the text must stay readable
+        self.check_results(names)
+        top, bottom = self.app.feedback.yview() or (0, 0)
+        if (top, bottom) != (0, 0):
+            self.assertLess(bottom, 1)  # it scrolls
+            self.app.feedback.see("end")
+            self.app.root.update()
+            self.assertEqual(self.app.feedback.yview()[1], 1)
+        self.click(self.app.refresh_button)
+        self.assertNotIn("Проект №", self.feedback())
+        self.assertIn("НЕ ЗАВЕРШЕНО", self.feedback())
+        self.start()
+        self.assertNotIn("Проект №", self.feedback())
+        self.assertIn("НЕ ЗАВЕРШЕНО", self.feedback())
+        self.click(self.app.settle_button)
+        self.assertEqual(self.flags(), [("applied", 1)] * 5 + [("abandoned", 1)])
+
+    def test_nothing_is_acknowledged_while_the_window_is_hidden(self):
+        names = self.leave_results()
+        root = tk.Tk()
+        root.withdraw()
+        self.app = gui.App(root, Service(Store(self.path)), self.path)
+        root.update()
+        self.check_results(names)
+        self.assertEqual(self.flags(), [("applied", 0)] * 5 + [("intent", 0)])
+        root.deiconify()
+        root.update()
+        self.check_results(names)
+        self.assertEqual(self.flags(), [("applied", 1)] * 5 + [("intent", 0)])
+
+    def test_failure_during_the_start_loses_no_result(self):
+        names = self.leave_results()
+        for step in ("first", "second"):
+            for part in ("draw", "say", "enable"):
+                with self.subTest(step, part=part):
+                    calls, real = [], getattr(gui.App, part)
+
+                    def failing(app, *args):
+                        calls.append(1)
+                        if len(calls) >= (1 if step == "first" else 2):
+                            raise tk.TclError("no window")
+                        return real(app, *args)
+
+                    with mock.patch.object(gui.App, part, failing):
+                        self.start(mapped=True)
+                        self.assertTrue(self.app.locked)
+                    self.assertEqual(self.flags(), [("applied", 0)] * 5 + [("intent", 0)])
+        self.start()
+        self.check_results(names)
+        self.assertEqual(self.flags(), [("applied", 1)] * 5 + [("intent", 0)])
+
+    def test_only_the_text_on_the_screen_counts(self):
+        """If the field does not hold the message, nothing in it has been shown."""
+        self.leave_results(intent=False)
+        put = gui.App.put
+
+        def cut(widget, text):
+            put(widget, text[:40])
+
+        with mock.patch.object(gui.App, "put", staticmethod(cut)):
+            self.start()
+            self.assertFalse(self.app.locked)
+        self.assertEqual(self.flags(), [("applied", 0)] * 5)
+        self.start()
+        self.assertEqual(self.flags(), [("applied", 1)] * 5)
 
     def test_text_changed_while_the_answer_is_missing_is_kept(self):
         button, _, _ = self.prepare("task")
@@ -1042,7 +1196,7 @@ class DamageTest(WindowCase):
         before = self.stored()
         for button in (self.app.buttons[Status.ASSIGNED], self.app.refresh_button):
             self.click(button)
-            self.assertIn("задача #2: неизвестное состояние 'bogus'", self.feedback())
+            self.assertIn("задача #2: в поле status неизвестное состояние", self.feedback())
             self.assert_empty_and_locked()
         self.app.create_project(), self.app.create_task(), self.app.act(self.app.service.assign)
         self.assertEqual(self.stored(), before)
@@ -1163,6 +1317,14 @@ class MainTest(unittest.TestCase):
                 asked, told, failed, windows = self.run_main(path, True)
             self.assertEqual((asked.call_count, told.call_count, failed.call_count, windows), (1, 0, 1, 0))
             self.assertEqual({each.name: each.read_bytes() for each in path.parent.iterdir()}, {"atm.db": image})
+            unknown = storage.UnknownMigration(path.with_name("copy.db"), "disk I/O error")
+            with mock.patch.object(gui, "migrate_database", side_effect=unknown):
+                asked, told, failed, windows = self.run_main(path, True)
+            self.assertEqual((asked.call_count, told.call_count, failed.call_count, windows), (1, 1, 0, 0))
+            text = told.call_args.args[1]
+            for part in ("НЕИЗВЕСТНО, обновлена ли база", "Не восстанавливайте копию, не заменяйте базу и не повторяйте",
+                         str(path.with_name("copy.db"))):
+                self.assertIn(part, text)
             asked, told, failed, windows = self.run_main(path, True)
             self.assertEqual((asked.call_count, told.call_count, failed.call_count, windows), (1, 1, 0, 1))
             (backup,) = path.parent.glob("*backup*")

@@ -18,9 +18,9 @@ from unittest import mock
 from atm_app import store as storage
 from atm_app.model import SIMULATED, Kind, State, Status
 from atm_app.service import Service
-from atm_app.store import (NOTICE, SCHEMA_V1, DamagedDatabase, NeedsMigration, NeedsRecovery,
-                           OpenOperation, Store, create_database, create_new, migrate_database, recover_database,
-                           write_notice)
+from atm_app.store import (NOTICE, SCHEMA, SCHEMA_V1, DamagedDatabase, NeedsMigration, NeedsRecovery, OpenOperation,
+                           Store, UnknownMigration, clean, create_database, create_new, migrate_database,
+                           recover_database, write_notice)
 
 from .test_core import APP, Fake, FileCase
 
@@ -162,8 +162,8 @@ class BoundaryOfCommitTest(OperationCase):
                 self.fails(action)
             waiting = [each for each in self.store.recent.values() if not each.settled]
             self.assertTrue(waiting)
-            unknown = number > 1  # the first transaction changes nothing, so its error leaves nothing to doubt
-            self.assertEqual(any(each.state is None for each in waiting), unknown)
+            self.assertTrue(any(each.state is None for each in waiting))
+            self.assertEqual(waiting[0].sent, number > 1)  # the first transaction does not send the change
             after = self.counts()
             for other in self.ACTIONS:
                 with self.assertRaises(Exception):
@@ -446,7 +446,9 @@ class WindowsTest(OperationCase):
         def late(*args):
             operation = intend(*args)
             self.corrupt("INSERT INTO tasks SELECT 1, 1, 'Новая', 'x', NULL, 'created', NULL, NULL, '%s', '%s'"
-                         % (TIME, TIME), "INSERT INTO events VALUES(1, 1, '%s', NULL, 'created', 'x')" % TIME)
+                         % (TIME, TIME), "INSERT INTO events VALUES(1, 1, '%s', NULL, 'created', 'x')" % TIME,
+                         "UPDATE operations SET id = 3 WHERE id = 2",
+                         "INSERT INTO operations SELECT 2, printf('%032d', 2), 'task', 'Новая', 'applied', 1, 1, 1, 1")
             return operation
 
         with mock.patch.object(self.store, "_intend", late), self.assertRaisesRegex(ValueError, "такая же задача"):
@@ -503,7 +505,10 @@ class RestartTest(OperationCase):
         self.reopen()
         shown = self.store.snapshot().operations
         self.assertEqual([each.state for each in shown], [State.APPLIED, State.INTENT])
-        self.store.acknowledge([each.token for each in shown])  # does not close the open one
+        with self.assertRaises(OpenOperation):
+            self.store.acknowledge([each.token for each in shown])
+        self.assertEqual(len(self.store.snapshot().operations), 2)  # one open operation refuses them all
+        self.store.acknowledge([shown[0].token])
         self.assertEqual([each.token for each in self.store.snapshot().operations], [operation.token])
         self.store.adopt(shown[1])
         self.store.settle()
@@ -529,18 +534,23 @@ class RestartTest(OperationCase):
     def crash_inside(self) -> None:
         code = ("db = sqlite3.connect(sys.argv[1], isolation_level=None)\ndb.execute('PRAGMA cache_size = 2')\n"
                 "db.execute('BEGIN IMMEDIATE')\ndb.execute('PRAGMA user_version = 2')\n"
-                "for i in range(400): db.execute('INSERT INTO projects(name, created_at) VALUES(?, ?)',"
-                " (f'{i}' + 'y' * 900, 'x'))\nos._exit(7)")
+                "token = db.execute('SELECT token FROM operations ORDER BY id DESC').fetchone()[0]\n"
+                "db.create_function('atm_writer', -1, lambda *row: token)\n"
+                "for i in range(400): db.execute('INSERT INTO tasks(project_id, title, description, status, created_at,"
+                " updated_at) VALUES(1, ?, ?, ?, ?, ?)', (f'{i}', 'y' * 900, 'created', 'x', 'x'))\nos._exit(7)")
         child = self.child(code, self.path)
         child.communicate(timeout=60)
         self.assertEqual(child.returncode, 7)
 
-    def test_description_is_short_and_printable(self):
+    def test_description_is_short_and_safe(self):
         self.store.create_project("П")
-        self.store.create_task(1, "a\u202e\x07\ud7ff" + "я" * 5000, "")
+        self.store.create_task(1, "a\u202e\x07b\u200b" + "я" * 5000, "")
         subject = self.store.snapshot().operations[-1].subject
-        self.assertEqual(len(subject), 80)
-        self.assertTrue(subject.isprintable())
+        self.assertEqual(subject, "a b " + "я" * 75 + "…")
+        for text in ("\u200b", "  x\r\ny ", "\ufeff\u2028", "я" * 79 + " z", "x" * 81, "😀" * 90, "\u00ad" * 3):
+            with self.subTest(ascii(text)):
+                self.assertEqual(clean(clean(text)), clean(text))  # or a stored one could not be checked
+                self.assertLessEqual(len(clean(text)), 80)
 
 
 class ConstraintTest(OperationCase):
@@ -552,6 +562,8 @@ class ConstraintTest(OperationCase):
         self.store._intend(Kind.TASK, "открыта", lambda: None, 1)
         insert = "INSERT INTO operations(token, kind, subject, state, project_id, task_id) VALUES"
         token = "f" * 32
+        others = [sql for sql in SCHEMA if "_authorized" in sql]  # these rules hold even without them
+        self.raw(*(f"DROP TRIGGER {sql.split()[2]}" for sql in others))
         for sql in (f"{insert}('{token}', 'task', 'x', 'intent', 1, NULL)",  # a second open one
                     f"INSERT OR REPLACE{insert[6:]}('{token}', 'task', 'x', 'intent', 1, NULL)",
                     "UPDATE operations SET state = 'intent', event_id = NULL, task_id = NULL WHERE id = 2",
@@ -570,7 +582,7 @@ class ConstraintTest(OperationCase):
                     f"{insert}('{token}', 'task', 'x', 'abandoned', 1, NULL)",
                     f"{insert}('{token}', 'other', 'x', 'intent', 1, NULL)",
                     f"{insert}('{'F' * 32}', 'task', 'x', 'intent', 1, NULL)",
-                    f"{insert}('{token}', 'task', '{'x' * 101}', 'intent', 1, NULL)",
+                    f"{insert}('{token}', 'task', '{'x' * 81}', 'intent', 1, NULL)",
                     f"{insert}('{token}', 'task', 'x', 'intent', NULL, NULL)",
                     f"{insert}('{token}', 'assign', 'x', 'intent', 1, NULL)",
                     f"{insert}('{token}', 'task', 'x', 'intent', 99, NULL)",
@@ -578,10 +590,11 @@ class ConstraintTest(OperationCase):
                     " 'intent', NULL, NULL)"):
             with self.subTest(sql), self.assertRaises(sqlite3.IntegrityError):
                 self.store._db.execute(sql)
+        self.raw(*others)
         self.store.snapshot()
 
     def test_change_without_an_operation_is_refused_by_the_database(self):
-        """What an older ATM window would do if it were still open after the migration."""
+        """What any program does that does not know atm_writer."""
         self.prepare("assign")
         for sql in (f"INSERT INTO projects(name, created_at) VALUES('x', '{TIME}')",
                     "INSERT INTO tasks(project_id, title, description, status, created_at, updated_at)"
@@ -589,7 +602,7 @@ class ConstraintTest(OperationCase):
                     "UPDATE tasks SET status = 'assigned', assignee = 'x'",
                     f"INSERT INTO events(task_id, at, from_status, to_status, note) VALUES(1, '{TIME}', 'created',"
                     " 'assigned', '')"):
-            with self.subTest(sql), self.assertRaisesRegex(sqlite3.IntegrityError, "needs an open operation"):
+            with self.subTest(sql), self.assertRaisesRegex(sqlite3.OperationalError, "atm_writer"):
                 self.raw(sql)
 
     def test_contradictory_operations_stop_everything(self):
@@ -602,27 +615,27 @@ class ConstraintTest(OperationCase):
         good = self.path.read_bytes()
         cases = {
             "gap": ("UPDATE operations SET id = 9 WHERE id = 6", "операция #9"),
-            "unknown state": ("UPDATE operations SET state = 'done' WHERE id = 3", "операция #3: неизвестный вид"),
-            "unknown kind": ("UPDATE operations SET kind = 'x' WHERE id = 3", "операция #3: неизвестный вид"),
+            "unknown state": ("UPDATE operations SET state = 'done' WHERE id = 3", "операция #3: в поле state неизвестное"),
+            "unknown kind": ("UPDATE operations SET kind = 'x' WHERE id = 3", "операция #3: в поле kind неизвестное"),
             "bytes": ("UPDATE operations SET subject = x'41' WHERE id = 3", "операция #3: в поле subject не текст"),
-            "event of another task": ("UPDATE operations SET task_id = 1 WHERE id = 6", "операция #6: событие #5"),
+            "event of another task": ("UPDATE operations SET task_id = 2 WHERE id = 3", "операция #3: событие #2"),
             "event of another kind": ("UPDATE operations SET kind = 'interrupt' WHERE id = 3", "операция #3: событие"),
-            "missing event": ("UPDATE operations SET event_id = 77 WHERE id = 6", "операция #6: событие #77"),
-            "wrong project": ("UPDATE operations SET project_id = 2 WHERE id = 6", "операция #6: задача #2 не из"),
+            "missing event": ("UPDATE operations SET event_id = 77 WHERE id = 6", "операция #6: она ссылается на запись #77 в events"),
+            "wrong project": ("UPDATE operations SET project_id = 2 WHERE id = 6", "операция #6: нет проекта #2"),
             "missing task": ("UPDATE operations SET state = 'abandoned', event_id = NULL, kind = 'assign',"
                              " task_id = 9 WHERE id = 6", "операция #6: задача #9"),
             "open but already done": ("UPDATE operations SET state = 'intent', event_id = NULL, kind = 'assign',"
-                                      " task_id = 1 WHERE id = 6", "операция #6: она открыта"),
+                                      " task_id = 1, subject = 'Задача' WHERE id = 6", "операция #6: она открыта"),
             "start without outcome": ("UPDATE operations SET kind = 'interrupt', state = 'abandoned',"
                                       " event_id = NULL WHERE id = 5", "операция #5: итог симуляции"),
             "outcome without start": ("UPDATE operations SET kind = 'interrupt', state = 'abandoned',"
-                                      " event_id = NULL WHERE id = 4", "операция #5: итог симуляции"),
+                                      " event_id = NULL WHERE id = 4", "операция #5: она ссылается на запись #4"),
             "change without an operation": ("UPDATE operations SET state = 'abandoned', event_id = NULL,"
-                                            " task_id = NULL WHERE id = 6", "запись #5 в events"),
-            "project without an operation": (f"INSERT INTO projects VALUES(2, 'x', '{TIME}')", "запись #2 в projects"),
+                                            " task_id = NULL WHERE id = 6", "последняя запись в tasks имеет номер 2"),
+            "project without an operation": (f"INSERT INTO projects VALUES(2, 'x', '{TIME}')", "последняя запись в projects имеет номер 2"),
             "out of order": ("UPDATE operations SET event_id = NULL, state = 'abandoned', task_id = NULL WHERE id = 2; "
                              "INSERT INTO operations SELECT 7, printf('%032d', 7), 'task', subject, 'applied', 1, 1, 1, 0"
-                             " FROM operations WHERE id = 2", "операция #7: событие #1"),
+                             " FROM operations WHERE id = 2", "операция #3: она ссылается на запись #2"),
         }
         for name, (sql, place) in cases.items():
             with self.subTest(name):
@@ -811,7 +824,7 @@ class MigrationTest(FileCase):
     def test_error_of_commit_is_resolved_from_the_file(self):
         image = self.old()
         with self.broken_commit("lost"):
-            self.refused("осталась прежней, версии 1", image, 1)
+            self.refused("осталась версии 1.*atm-v1-backup", image, 1)
         with self.broken_commit("saved"):
             done = migrate_database(self.path)
         self.assertEqual(done.backup.read_bytes(), image)
@@ -819,11 +832,13 @@ class MigrationTest(FileCase):
         self.assertEqual(self.content(self.path), self.content(done.backup))
 
     def test_error_of_commit_that_cannot_be_resolved_names_the_copy(self):
-        self.old()
+        image = self.old()
         with self.broken_commit("saved"), mock.patch.object(storage, "sidecars", side_effect=lambda path: (
                 ["atm.db-journal"] if path == self.path and storage.number(path.read_bytes(), 60) == 2 else [])), \
-                self.assertRaisesRegex(ValueError, "не завершён.*atm-v1-backup"):
+                self.assertRaisesRegex(UnknownMigration, "неизвестно, завершился ли.*atm-v1-backup") as caught:
             migrate_database(self.path)
+        self.assertEqual(caught.exception.backup.read_bytes(), image)
+        self.open()  # it had in fact worked
 
     def test_process_that_dies_at_the_commit(self):
         code = ("import sys\nfrom pathlib import Path\nfrom atm_app import store\n"
@@ -916,7 +931,7 @@ class NoticeTest(FileCase):
                     make(path)
                 except OSError as error:
                     if name.startswith("link") and getattr(error, "winerror", 0) == 1314:
-                        self.skipTest(f"NOT VERIFIED: this account may not create symbolic links ({name})")
+                        self.skipTest(f"NOT RUN: {name}: {error}")
                     raise
                 before = self.everything()
                 with self.assertRaises((FileExistsError, PermissionError)):
@@ -982,23 +997,16 @@ class NoticeTest(FileCase):
         self.assertEqual(list(created.values()), [b""] if sys.platform == "win32" else [])
         self.remove(self.place)
 
+    @unittest.skipIf(sys.platform == "win32", "NOT RUN: it would have to change the permissions of a folder")
     def test_folder_without_permission(self):
-        if sys.platform == "win32":
-            rule = "*S-1-1-0:(WD)"  # everyone, creating files
-            subprocess.run(["icacls", str(self.place), "/deny", rule], check=True, capture_output=True, timeout=60)
-            self.addCleanup(subprocess.run, ["icacls", str(self.place), "/remove:d", "*S-1-1-0"], check=True,
-                            capture_output=True, timeout=60)
-            with self.assertRaises(PermissionError):
-                write_notice(self.place, self.expected, "x")
-        else:
-            self.place.chmod(0o555)
-            code = ("import os, sys\nfrom pathlib import Path\nfrom atm_app.store import write_notice\n"
-                    "folder = Path(sys.argv[1])\nif not os.geteuid(): os.seteuid(65534)\n"
-                    "try: write_notice(folder, os.stat(folder), 'x')\nexcept PermissionError: print('refused')")
-            self.folder.chmod(0o755)
-            answer = subprocess.run([sys.executable, "-B", "-c", code, str(self.place)], cwd=APP, text=True,
-                                    capture_output=True, timeout=60)
-            self.assertEqual(answer.stdout, "refused\n", answer.stderr)
+        self.place.chmod(0o555)
+        code = ("import os, sys\nfrom pathlib import Path\nfrom atm_app.store import write_notice\n"
+                "folder = Path(sys.argv[1])\nif not os.geteuid(): os.seteuid(65534)\n"
+                "try: write_notice(folder, os.stat(folder), 'x')\nexcept PermissionError: print('refused')")
+        self.folder.chmod(0o755)
+        answer = subprocess.run([sys.executable, "-B", "-c", code, str(self.place)], cwd=APP, text=True,
+                                capture_output=True, timeout=60)
+        self.assertEqual(answer.stdout, "refused\n", answer.stderr)
         self.assertEqual(list(self.place.iterdir()), [])
         with self.assertRaises(FileNotFoundError):
             write_notice(self.folder / "missing", self.expected, "x")

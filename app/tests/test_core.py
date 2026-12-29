@@ -301,7 +301,7 @@ class DatabaseTest(CoreCase):
 
     def test_changed_databases_are_refused(self):
         for name, statement in (("version", "PRAGMA user_version = 3"), ("schema", "DROP TRIGGER events_no_delete"),
-                                ("schema of operations", "DROP TRIGGER events_insert_in_operation"),
+                                ("schema of operations", "DROP TRIGGER events_insert_authorized"),
                                 ("index", "DROP INDEX operations_one_intent"),
                                 ("history", "UPDATE tasks SET status = 'assigned', assignee = 'x'")):
             with self.subTest(name):
@@ -631,8 +631,8 @@ class DiagnosticsTest(CoreCase):
     def test_unknown_task_status_names_the_task(self):
         self.new_task()
         self.store.create_task(1, "Вторая", "")
-        self.check_refused("задача #2: неизвестное состояние 'bogus'", "UPDATE tasks SET status = 'bogus' WHERE id = 2")
-        self.check_refused("задача #3: неизвестное состояние 'bogus'",
+        self.check_refused("задача #2: в поле status неизвестное состояние$", "UPDATE tasks SET status = 'bogus' WHERE id = 2")
+        self.check_refused("задача #3: в поле status неизвестное состояние$",
                            "INSERT INTO tasks SELECT 3, project_id, title, description, 'x', 'bogus', result, error,"
                            " created_at, updated_at FROM tasks WHERE id = 2")
 
@@ -691,13 +691,15 @@ class FileCase(CoreCase):
                 "db.execute('PRAGMA journal_mode = ' + sys.argv[2])\n"
                 "db.execute('BEGIN IMMEDIATE')\n"
                 "db.execute('PRAGMA user_version = 2')\n"  # puts page 1 in the journal, as every real COMMIT does
+                "db.create_function('atm_writer', -1, lambda *row: token)\n"
                 "for i in range(400):\n"
+                "    token, name = f'{i:032x}', f'{i}' + 'y' * 900\n"
                 "    db.execute('INSERT INTO operations(token, kind, subject, state) VALUES(?, ?, ?, ?)',\n"
-                "               (f'{i:032x}', 'project', str(i), 'intent'))\n"
+                "               (token, 'project', name[:79] + chr(0x2026), 'intent'))\n"
                 "    new = db.execute('INSERT INTO projects(name, created_at) VALUES(?, ?)',\n"
-                "                     (f'{i}' + 'y' * 900, 'x')).lastrowid\n"
+                "                     (name, '2026-01-01T00:00:00.000000+00:00')).lastrowid\n"
                 "    db.execute('UPDATE operations SET state = ?, project_id = ? WHERE token = ?',\n"
-                "               ('applied', new, f'{i:032x}'))\n"
+                "               ('applied', new, token))\n"
                 "if sys.argv[2] == 'wal': db.execute('COMMIT')\n"
                 "os._exit(7)")
         ended = subprocess.run([sys.executable, "-B", "-c", code, str(path), mode], timeout=60)
@@ -1096,7 +1098,7 @@ class RecoveryTest(FileCase):
         self.recover(1)
 
     def test_journal_that_sqlite_ignores_does_not_block_recovery(self):
-        for suffix, data in (("-journal", b""), ("-journal", bytes(600)), ("-shm", b"x" * 99)):
+        for suffix, data in (("-journal", b""), ("-journal", bytes(600))):
             with self.subTest(suffix, size=len(data)):
                 self.fresh()
                 self.open()
@@ -1136,9 +1138,19 @@ class RecoveryTest(FileCase):
                 self.beside(suffix).write_bytes(data)
                 self.refuse(reason)
         self.beside("-journal").unlink()
+        for suffix in ("-wal", "-shm"):  # an empty file is not the same as none
+            for data in (b"", b"theirs" * 99):
+                with self.subTest(suffix, size=len(data)):
+                    self.beside(suffix).write_bytes(data)
+                    with self.assertRaises(NeedsRecovery):
+                        Store(self.path)
+                    self.refuse(f"файл {suffix}, но эта база его не использует")
+                    self.beside(suffix).unlink()
         self.raw("PRAGMA journal_mode = WAL")
         self.beside("-wal").write_bytes(b"theirs" * 99)
         self.refuse("не похож на журнал")
+        self.beside("-wal").write_bytes(b"")  # SQLite itself leaves one when everything is already in the database
+        self.recover(1)
 
     def test_change_while_the_files_are_read_is_noticed(self):
         self.store.close()
@@ -1241,8 +1253,8 @@ class PlaceTest(FileCase):
 class BoundaryTest(unittest.TestCase):
     def test_application_imports_no_network_process_or_thread_modules(self):
         """A new import must be added here on purpose."""
-        allowed = {"argparse", "collections", "contextlib", "ctypes", "dataclasses", "datetime", "enum",
-                   "msvcrt", "os", "pathlib", "secrets", "sqlite3", "stat", "sys", "tempfile", "time", "tkinter", "traceback", "typing"}
+        allowed = {"argparse", "collections", "contextlib", "ctypes", "dataclasses", "datetime", "enum", "io",
+                   "msvcrt", "os", "pathlib", "re", "secrets", "sqlite3", "stat", "sys", "tempfile", "time", "tkinter", "traceback", "typing"}
         files = {"close", "fstat", "fsync", "geteuid", "link", "lstat", "major", "minor", "open", "path", "stat",
                  "stat_result", "O_CLOEXEC", "O_CREAT", "O_DIRECTORY", "O_EXCL", "O_NOFOLLOW", "O_RDONLY",
                  "O_WRONLY"}  # nothing can start

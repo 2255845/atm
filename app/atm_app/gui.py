@@ -12,8 +12,8 @@ from tkinter import font, messagebox, ttk
 
 from .model import TRANSITIONS, Event, Kind, Operation, Project, Snapshot, State, Status, Task
 from .service import Service
-from .store import (NeedsMigration, NeedsRecovery, Store, create_database, exists, migrate_database,
-                    recover_database)
+from .store import (NeedsMigration, NeedsRecovery, Store, UnknownMigration, create_database, exists,
+                    migrate_database, recover_database)
 
 BANNER = "SIMULATION ONLY \N{EM DASH} NO REAL AGENTS OR PROVIDER ACCOUNTS ARE CONNECTED."
 DEFAULT_DATABASE = Path(__file__).resolve().parent.parent / "data" / "atm.db"
@@ -37,10 +37,15 @@ MIGRATE = ("База:\n{path}\n\nОна создана прежней верси
            "Закройте другие окна ATM. Обновить базу? Если нет, ATM её не изменит и не откроет.")
 MIGRATED = ("База обновлена. Проектов: {done.projects}, задач: {done.tasks}, событий: {done.events}.\n\n"
             "Копия прежней базы:\n{done.backup}\n\nATM её не удалит и не изменит.")
+MIGRATION_UNKNOWN = ("База:\n{path}\n\nНЕИЗВЕСТНО, обновлена ли база: {error}\n\n"
+                     "Не восстанавливайте копию, не заменяйте базу и не повторяйте обновление, пока исходный файл не "
+                     "проверен. Копия и все файлы рядом с базой должны остаться на месте.\n\n"
+                     "Закройте все окна ATM и запустите его снова. Если он откроет базу, обновление завершено: "
+                     "проверьте проекты. Если снова предложит обновить, база осталась прежней. Если предложит "
+                     "восстановление или откажется, сохраните копии всех файлов и разберитесь до любых изменений.")
 KINDS = {Kind.PROJECT: "создание проекта", Kind.TASK: "создание задачи", Kind.ASSIGN: "назначение задачи",
          Kind.START: "запуск симуляции задачи", Kind.OUTCOME: "итог симуляции задачи",
          Kind.INTERRUPT: "прерывание задачи"}
-SHOWN = 4  # operations in one message
 
 
 @dataclass(frozen=True)
@@ -48,7 +53,8 @@ class Report:
     """What the window tells about the last action. saved is None if the message is not about a write."""
     text: str
     good: bool = True
-    saved: bool | None = None  # True as soon as anything is or may be saved: it must not be repeated
+    saved: bool | None = None  # True as soon as anything is, may be or is still about to be saved: do not repeat it
+    tokens: tuple[str, ...] = ()  # the final results that the text tells about
 
 
 def name(operation: Operation) -> str:
@@ -71,9 +77,16 @@ def tell(operation: Operation, mine: bool) -> tuple[str, bool, bool]:
     if operation.state is None:
         what = "итог" if started else name(operation)
         ran = " Симулятор не запускался." if operation.kind is Kind.START else ""
+        if not operation.sent:
+            return (f"НЕИЗВЕСТНО, записано ли намерение: {what}. Само изменение не начиналось и не сохранено.{ran} "
+                    "Не повторяйте это действие, в том числе в другом окне. Нажмите «Обновить»: ATM проверит базу.",
+                    False, True)
         return (f"{run}НЕИЗВЕСТНО, сохранено ли: {what}.{ran} Не повторяйте это действие, в том числе в другом окне. "
                 "Нажмите «Обновить»: ATM проверит базу.", False, True)
-    if operation.state is State.INTENT and not mine:
+    if operation.state is State.INTENT and mine:
+        return (f"{run}НЕ ЗАВЕРШЕНО: {name(operation)}. Изменение не сохранено, но операция ещё открыта. Не повторяйте "
+                "это действие, в том числе в другом окне. Нажмите «Обновить»: ATM её закроет.", False, True)
+    if operation.state is State.INTENT:
         return (f"{run}НЕ ЗАВЕРШЕНО: {name(operation)}, начато в другом окне или в прошлый раз. Не повторяйте это "
                 "действие. Пока оно не разобрано, ATM ничего не меняет. Нажмите «Разобрать операцию»: ATM точно узнает, "
                 "сохранено ли оно. Если другое окно ещё работает над ним, оно получит отказ.", False, True)
@@ -83,14 +96,19 @@ def tell(operation: Operation, mine: bool) -> tuple[str, bool, bool]:
 
 
 def compose(own: list[Operation], others: list[Operation], trouble: str) -> Report:
-    """One message about everything that the user has not seen yet. This window's own action comes first."""
+    """One message about everything that the user has not seen yet, however much it is: the field scrolls.
+
+    What is unresolved comes first, and in each part this window's own action.
+    """
     if not own and not others:
         return Report(f"ОШИБКА: не сохранено: {trouble}" if trouble else "ОШИБКА: действие прервано, не сохранено",
                       False, False)
-    lines, good, saved = [], True, False
+    open_lines, lines, good, saved, tokens = [], [], True, False, []
     for group, mine in ((own, True), (others, False)):
         for position, each in enumerate(group):
             after = group[position + 1] if position + 1 < len(group) else None
+            if each.settled:
+                tokens.append(each.token)
             if each.kind is Kind.START and each.state is State.APPLIED and after and after.kind is Kind.OUTCOME:
                 continue  # the text about the outcome names the start as well
             if mine and each.kind is Kind.OUTCOME and position and group[position - 1].state is not State.APPLIED:
@@ -101,24 +119,31 @@ def compose(own: list[Operation], others: list[Operation], trouble: str) -> Repo
                     text += f" При записи была ошибка, но проверка базы подтвердила сохранение: {trouble}"
                 else:
                     text += f" Причина: {trouble}" if kept else f": {trouble}"
-            lines.append(text)
+            (lines if each.settled else open_lines).append(text)
             good, saved = good and fine, saved or kept
     if not own and trouble:
-        lines.insert(0, f"ОШИБКА: не сохранено: {trouble}")
+        open_lines.insert(0, f"ОШИБКА: не сохранено: {trouble}")
         good = False
-    if len(lines) > SHOWN:
-        lines[SHOWN:] = [f"И ещё операций: {len(lines) - SHOWN}. Они видны в истории задач."]
-    return Report("\n".join(lines), good, saved)
+    lines = open_lines + lines
+    if len(lines) > 2:
+        lines.insert(0, f"Сообщений: {len(lines)}. Прокрутите, чтобы прочитать все.")
+    return Report("\n".join(lines), good, saved, tuple(tokens))
 
 
 def notice_text(path: Path, operations: list[Operation]) -> str:
     """For the file that is written when the window cannot show anything. Errors are left out: they may be long."""
-    known = {State.APPLIED: "СОХРАНЕНО", State.ABANDONED: "не сохранено", State.INTENT: "не завершено",
-             None: "НЕИЗВЕСТНО, сохранено ли"}
+    known = {State.APPLIED: "СОХРАНЕНО", State.ABANDONED: "не сохранено",
+             State.INTENT: "НЕ ЗАВЕРШЕНО, операция ещё открыта", None: "НЕИЗВЕСТНО, сохранено ли"}
+
+    def state(each: Operation) -> str:
+        if each.state is None and not each.sent:
+            return "НЕИЗВЕСТНО, записано ли намерение (само изменение не начиналось)"
+        return known[each.state]
+
     return "\n".join((
         f"ATM, {datetime.now():%d.%m.%Y %H:%M:%S}. Окно не смогло показать это сообщение.", f"База: {path}", "",
-        *(f"{known[each.state]}: {name(each)}" for each in operations), "",
-        "Не повторяйте то, что сохранено или неизвестно. Запустите ATM снова: он проверит базу и покажет точный ответ.",
+        *(f"{state(each)}: {name(each)}" for each in operations), "",
+        "Не повторяйте то, что сохранено, не завершено или неизвестно. Запустите ATM снова: он проверит базу и покажет точный ответ.",
         "ATM этот файл не читает, не меняет и не удаляет. Прочитав, его можно удалить.", ""))
 
 
@@ -181,7 +206,12 @@ class App:
         self.report = Report("Создайте первый проект.")
         self.trouble = ""  # the error of the last action
         self.following = False  # the result of the last action has not been shown yet
-        self.others: list[Operation] = []  # operations of other windows or runs that are still to be told about
+        # What the message is about, by token. It stays until the user's next action, so that a refresh which only Tk
+        # has asked for cannot replace a result that has just appeared
+        self.own: dict[str, Operation] = {}
+        self.others: dict[str, Operation] = {}  # of other windows or earlier runs
+        self.seen: set[str] = set()  # acknowledged in the database
+        self.started = False  # the first screen is complete
         self.inputs: tuple[Input, ...] = ()  # fields of the last action, to be cleared if it is saved
         self.noticed: str | None = None  # what the last notice file says, so that a refresh does not write it again
         self.failed = False  # Tk has reported an error since the last refresh began
@@ -223,6 +253,9 @@ class App:
             if self.report.saved is None:
                 self.report = Report("Выберите проект и задачу.")
             self.reload()
+        self.started = True
+        root.bind("<Map>", lambda event: self.confirm() if event.widget is root else None)
+        self.confirm()
 
     def build_projects(self, parent: tk.Misc) -> ttk.LabelFrame:
         frame = ttk.LabelFrame(parent, text="Проекты (синтетические)", padding=6)
@@ -345,7 +378,7 @@ class App:
 
     def write_notice(self) -> None:
         """A convenience: the database itself remembers the operations. If it fails, nothing claims that it worked."""
-        operations = [*self.store.recent.values(), *self.others]
+        operations = [*self.own.values(), *self.others.values()]
         state = "\n".join(f"{each.token} {each.state}" for each in operations)
         if not operations or state == self.noticed:
             return
@@ -384,19 +417,21 @@ class App:
         self.failed = False
         try:
             self.store.settle()
-            own = list(self.store.recent.values())
-            saved = [each for each in own if each.state is State.APPLIED]
+            self.own.update(self.store.recent)
+            saved = [each for each in self.own.values() if each.state is State.APPLIED]
             if self.following and saved:
                 self.wanted = saved[-1].project_id, saved[-1].task_id
             shown = self.store.snapshot(*self.wanted)
             selected = shown.project and shown.project.id, shown.task and shown.task.id
             if self.following and saved and self.wanted != selected:
                 raise LookupError("в прочитанной базе нет сохранённой записи")
-            self.others = [each for each in shown.operations if each.token not in self.store.recent]
-            self.blocked = next((each for each in self.others if not each.settled), None)
-            if own or self.others:
-                self.report = compose(own, self.others, self.trouble)
-            if saved:
+            found = {each.token: each for each in shown.operations if each.token not in self.own}
+            told = {token: each for token, each in self.others.items() if token in self.seen}
+            self.others = {**told, **found}
+            self.blocked = next((each for each in found.values() if not each.settled), None)
+            if self.own or self.others:
+                self.report = compose([*self.own.values()], [*self.others.values()], self.trouble)
+            if self.following and saved:
                 for each in self.inputs:
                     each.forget()
             self.draw(shown)
@@ -412,18 +447,30 @@ class App:
             return False
         finally:
             self.busy = False
-        self.acknowledge([each.token for each in own + self.others if each.settled])
-        self.following, self.inputs, self.trouble, self.noticed = False, (), "", None
+        self.following, self.inputs, self.noticed = False, (), None
         self.locked = False
+        self.confirm()
         return True
 
-    def acknowledge(self, tokens: list[str]) -> None:
-        """If this fails, the database keeps the message, and the next refresh or start shows it once more."""
-        if tokens:
-            try:
+    def confirm(self) -> None:
+        """Acknowledge the results on the screen: only those that the text tells about, and only if it is really there.
+
+        If this fails, the database keeps the message, and the next refresh or start shows it once more.
+        """
+        try:
+            if (not self.started or self.locked or self.busy or not self.root.winfo_viewable()
+                    or self.feedback.get("1.0", "end-1c") != self.report.text):
+                return
+            tokens = [each for each in self.report.tokens if each not in self.seen]
+            if tokens:
                 self.store.acknowledge(tokens)
-            except Exception as error:
-                log(error)
+                self.seen.update(tokens)
+        except Exception as error:
+            log(error)
+
+    def forget(self) -> None:
+        """The user goes on, so the last message has done its work. What is not acknowledged comes back by itself."""
+        self.own, self.others, self.trouble = {}, {}, ""
 
     def draw(self, shown: Snapshot) -> None:
         self.task = shown.task
@@ -470,7 +517,8 @@ class App:
         if self.busy:
             return
         if not (self.locked and self.report.saved is not None):  # an outcome that has not been shown properly stays
-            self.report, self.trouble = Report("Экран обновлён."), ""
+            self.forget()
+            self.report = Report("Экран обновлён.")
         self.reload()
 
     def settle(self) -> None:
@@ -478,7 +526,8 @@ class App:
         if self.locked or not self.blocked:
             return self.refuse()
         self.store.adopt(self.blocked)
-        self.trouble, self.following = "", True
+        self.forget()
+        self.following = True
         self.reload()
 
     def write(self, action: Callable[[], object], inputs: tuple[Input, ...] = ()) -> None:
@@ -489,9 +538,9 @@ class App:
         """
         if self.locked or self.blocked:
             return self.refuse()
-        self.locked, self.busy, self.following, self.inputs, self.trouble = True, True, True, inputs, ""
+        self.locked, self.busy, self.following, self.inputs = True, True, True, inputs
         self.store.forget_settled()
-        self.others = []
+        self.forget()
         try:
             action()
         except Exception as error:
@@ -499,7 +548,8 @@ class App:
             self.trouble = describe(error)
         finally:
             self.busy = False
-            self.report = compose(list(self.store.recent.values()), [], self.trouble)
+            self.own = dict(self.store.recent)
+            self.report = compose([*self.own.values()], [], self.trouble)
         self.reload()
 
     def refuse(self) -> None:
@@ -558,7 +608,12 @@ def open_store(root: tk.Tk, path: Path) -> Store | None:
     except NeedsMigration:
         if not messagebox.askyesno("ATM", MIGRATE.format(path=path), icon="warning", default="no", parent=root):
             return None
-        messagebox.showinfo("ATM", MIGRATED.format(done=migrate_database(path)), parent=root)
+        try:
+            done = migrate_database(path)
+        except UnknownMigration as error:
+            messagebox.showwarning("ATM", MIGRATION_UNKNOWN.format(path=path, error=error), parent=root)
+            return None
+        messagebox.showinfo("ATM", MIGRATED.format(done=done), parent=root)
         return Store(path)
     except NeedsRecovery as found:
         names = ", ".join(found.names)
