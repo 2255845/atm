@@ -14,19 +14,24 @@ except ImportError:
     raise unittest.SkipTest("tkinter is not installed")
 
 from atm_app import gui
+from atm_app import store as storage
 from atm_app.model import SIMULATED, Status
 from atm_app.service import Service
 from atm_app.simulator import ClaudeSimulator
-from atm_app.store import SIDECARS, Store
+from atm_app.store import SCHEMA, SIDECARS, Store, create_database
 
 LONG = ("Очень длинное название с пробелами " * 12 + "НеразрывноеСлово" * 25 + " 🙂👩‍💻 e\u0301 漢字 " + "конец")
 
 
-class GuiTest(unittest.TestCase):
+class WindowCase(unittest.TestCase):
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.path = Path(folder.name) / "atm.db"
+        self.path = Path(folder.name).resolve() / "atm.db"
+        waiting = mock.patch.object(storage, "SIDECAR_WAIT", 0)
+        waiting.start()
+        self.addCleanup(waiting.stop)
+        create_database(self.path)
         self.app = None
         self.start()
         self.addCleanup(lambda: self.app.close())
@@ -49,6 +54,10 @@ class GuiTest(unittest.TestCase):
                 named.configure(size=named.cget("size"))
         self.app = gui.App(root, Service(Store(self.path)), self.path)
         root.update()
+
+    def show(self, project: int | None, task: int | None) -> None:
+        self.app.wanted = project, task
+        self.app.reload()
 
     def click(self, button) -> None:
         button.invoke()
@@ -89,6 +98,16 @@ class GuiTest(unittest.TestCase):
     def stored(self) -> tuple:
         return self.rows("SELECT * FROM projects"), self.rows("SELECT * FROM tasks"), self.rows("SELECT * FROM events")
 
+    def outside(self, *statements: str) -> None:
+        """Change the data behind ATM's back, but leave the structure as it was."""
+        triggers = [sql for sql in SCHEMA if "TRIGGER" in sql]
+        db = sqlite3.connect(self.path)
+        for sql in ("PRAGMA ignore_check_constraints = ON", *(f"DROP TRIGGER {sql.split()[2]}" for sql in triggers),
+                    *statements, *triggers):
+            db.execute(sql)
+        db.commit()
+        db.close()
+
     def unreadable(self, name: str = "projects"):
         """From now on one of the reads behind a screen refresh fails. Writing still works."""
         return mock.patch.object(self.app.store, name, side_effect=sqlite3.OperationalError("read failed"))
@@ -100,6 +119,8 @@ class GuiTest(unittest.TestCase):
             self.assertTrue(button.instate(["disabled"]), button.cget("text"))
         self.assertFalse(self.app.refresh_button.instate(["disabled"]))
 
+
+class GuiTest(WindowCase):
     def test_whole_scenario_survives_a_restart(self):
         self.new_project()
         self.new_task('Odd {title} "quoted" \\ [x] $y')
@@ -164,7 +185,7 @@ class GuiTest(unittest.TestCase):
 
     def test_errors_are_shown_and_input_is_kept(self):
         self.new_task("Без проекта")
-        self.assertIn("ОШИБКА: сначала", self.feedback())
+        self.assertIn("ОШИБКА: не сохранено: сначала", self.feedback())
         self.assertEqual(self.app.task_title.get(), "Без проекта")
         self.new_project()
         self.new_project()
@@ -219,7 +240,7 @@ class GuiTest(unittest.TestCase):
         with self.unreadable():
             self.click(button)
             self.assertTrue(self.feedback().startswith("СОХРАНЕНО: "), self.feedback())
-            self.assertIn("экран обновить не удалось: OperationalError: read failed", self.feedback())
+            self.assertIn("Но экран обновить не удалось: OperationalError: read failed", self.feedback())
             self.assertNotIn("не сохранено", self.feedback())
             self.assert_empty_and_locked()
             after = self.stored()
@@ -230,11 +251,14 @@ class GuiTest(unittest.TestCase):
             self.app.root.update()
             self.assertIn("ничего не сделано", self.feedback())
             self.click(self.app.refresh_button)
-            self.assertIn("базу прочитать не удалось", self.feedback())
+            self.assertTrue(self.feedback().startswith("СОХРАНЕНО: "), self.feedback())
             self.assert_empty_and_locked()
         self.assertEqual(self.stored(), after)
         self.click(self.app.refresh_button)
-        self.assertEqual(self.feedback(), "Экран обновлён.")
+        self.assertTrue(self.feedback().startswith("СОХРАНЕНО: "), self.feedback())
+        self.assertNotIn("не удалось", self.feedback())
+        self.assertEqual((self.app.project_name.get(), self.app.task_title.get(), self.app.read_description()),
+                         ("", "", ""))
         self.assertEqual(self.stored(), after)
 
     def test_saved_project_is_not_repeated_after_a_failed_refresh(self):
@@ -246,8 +270,8 @@ class GuiTest(unittest.TestCase):
         self.new_project()
 
         def refill():
-            self.assertEqual(self.app.task_title.get(), "")  # cleared by the first, committed action
             self.app.task_title.set("Задача")
+            self.app.description.delete("1.0", "end")
             self.app.description.insert("1.0", "Описание")
 
         self.check_saved_once(self.app.task_button, self.app.create_task, refill, self.stored(), (0, 1, 1))
@@ -293,7 +317,8 @@ class GuiTest(unittest.TestCase):
 
         with mock.patch.object(self.app.store, "change", side_effect=broken):
             self.click(self.app.buttons[Status.RUNNING])
-        self.assertIn("Запуск симуляции записан, но её итог не сохранён", self.feedback())
+        self.assertEqual(self.feedback(), "СОХРАНЕНО: запуск задачи #1. Итог не сохранён. "
+                                          "Причина: OperationalError: disk full")
         self.assertEqual(self.enabled(), {Status.INTERRUPTED})
 
     def test_report_about_a_saved_change_survives_a_later_read_error(self):
@@ -302,7 +327,7 @@ class GuiTest(unittest.TestCase):
         self.app.task_button.invoke()
         with self.unreadable():
             self.app.root.update()  # Tk now reports the new selection, and the application reads again
-        self.assertIn("Задача #1 создана", self.feedback())
+        self.assertIn("СОХРАНЕНО: задача #1 создана", self.feedback())
 
     # R1-02: no stale data after a failed read
 
@@ -314,7 +339,7 @@ class GuiTest(unittest.TestCase):
         for name in ("projects", "tasks", "events"):
             for action in ("another project", "refresh"):
                 with self.subTest(read=name, action=action):
-                    self.app.load(2, 2)
+                    self.show(2, 2)
                     self.app.root.update()
                     self.assertIn("B", self.card()[1])
                     with self.unreadable(name):
@@ -364,7 +389,7 @@ class GuiTest(unittest.TestCase):
             self.start(scaling)
             for task, parts in ((1, (LONG + " проект", LONG + " задача", "последнее слово", "RuntimeError: " + LONG)),
                                 (2, (LONG + " проект",))):
-                self.app.load(1, task)
+                self.show(1, task)
                 for size in ((1100, 700), (900, 600)):
                     with self.subTest(scaling=scaling, task=task, size=size):
                         root = self.app.root
@@ -394,28 +419,406 @@ class GuiTest(unittest.TestCase):
                             self.assertGreaterEqual(button.winfo_height(), button.winfo_reqheight())
 
 
+class LockTest(WindowCase):
+    """T3-03: after COMMIT the window stays locked until it has shown the saved state completely.
+
+    The windows are real. The errors are not: they are put at exact places, and some steps need a counter as well.
+    """
+
+    ACTIONS = ("project", "task", "assign", "run", "failed run", "interrupt")
+
+    def setUp(self) -> None:
+        super().setUp()
+        dialog = mock.patch.object(gui.messagebox, "showerror")
+        self.dialog = dialog.start()
+        self.addCleanup(dialog.stop)
+        self.count = 0
+        self.saved_file = self.path.with_name("atm.db-saved.txt")
+
+    @staticmethod
+    def inject(*args, **kwargs):
+        raise tk.TclError("injected")
+
+    def prepare(self, action: str):
+        """A new project and, if needed, a task in the right state. Returns the button, its handler and new rows."""
+        app, store, self.count = self.app, self.app.store, self.count + 1
+        project = store.create_project(f"Проект {self.count}").id
+        task = None
+        if action not in ("project", "task"):
+            task = store.create_task(project, "Задача", "").id
+            if action != "assign":
+                store.change(task, Status.ASSIGNED, "test", assignee="claude-simulator")
+            if action == "interrupt":
+                store.change(task, Status.RUNNING, "test")
+        self.show(project, task)
+        app.root.update()
+        self.assertFalse(app.locked)
+        app.rows.clear()  # so that every list is drawn again and every injected error is reached
+        service = app.service
+        return {
+            "project": (app.project_button, app.create_project, (1, 0, 0)),
+            "task": (app.task_button, app.create_task, (0, 1, 1)),
+            "assign": (app.buttons[Status.ASSIGNED], lambda: app.act(service.assign), (0, 0, 1)),
+            "run": (app.buttons[Status.RUNNING], lambda: app.act(service.simulate), (0, 0, 2)),
+            "failed run": (app.buttons[Status.RUNNING], lambda: app.act(service.simulate), (0, 0, 2)),
+            "interrupt": (app.buttons[Status.INTERRUPTED], lambda: app.act(service.mark_interrupted), (0, 0, 1)),
+        }[action]
+
+    def fill(self, action: str) -> None:
+        if action == "project":
+            self.app.project_name.set(f"Новый {self.count}")
+        if action == "task":
+            self.app.task_title.set("Новая")
+            self.app.description.delete("1.0", "end")
+            self.app.description.insert("1.0", "Описание")
+
+    def fields(self) -> tuple[str, str, str]:
+        return self.app.project_name.get(), self.app.task_title.get(), self.app.read_description()
+
+    def faults(self, action: str) -> dict[str, list[tuple[object, str]]]:
+        """Every step of a refresh after COMMIT, in order. Each one is a method that will fail."""
+        app = self.app
+        fields = {"project": {"project name": [(app.project_name, "set")]},
+                  "task": {"title": [(app.task_title, "set")], "description": [(app.description, "delete")]}}
+        return {
+            "first step, reading": [(app.store, "snapshot")],
+            **fields.get(action, {}),
+            "project list, clearing": [(app.projects, "delete")], "project list": [(app.projects, "insert")],
+            "project selection": [(app.projects, "selection_set")],
+            **({} if action == "project" else {"task list": [(app.tasks, "insert")],
+                                               "task selection": [(app.tasks, "selection_set")]}),
+            "headline": [(app.headline, "configure")], "card": [(app.card, "insert")],
+            "history": [(app.history, "insert")], "window title": [(app.root, "title")],
+            "message": [(app.feedback, "insert")], "message colour": [(app.feedback, "configure")],
+            **{f"button {number}": [(button, "state")] for number, button in enumerate(
+                (app.project_button, app.task_button, *app.buttons.values()))},
+            "message and title": [(app.feedback, "insert"), (app.root, "title")],
+        }
+
+    @contextlib.contextmanager
+    def broken(self, places: list[tuple[object, str]]):
+        with contextlib.ExitStack() as stack:
+            mocks = [stack.enter_context(mock.patch.object(*place, side_effect=self.inject)) for place in places]
+            yield
+            for each in mocks:
+                each.assert_called()
+
+    def counts(self) -> tuple[int, ...]:
+        return tuple(len(table) for table in self.stored())
+
+    def assert_told_as_saved(self) -> None:
+        """Through whichever channel worked."""
+        texts = [self.feedback(), self.app.root.wm_title(), *(call.args[1] for call in self.dialog.call_args_list)]
+        if self.saved_file.exists():
+            texts.append(self.saved_file.read_text(encoding="utf-8").split("  ", 1)[1])
+        self.assertTrue(any(text.startswith("СОХРАНЕНО: ") for text in texts), texts)
+        self.assertFalse(any("не сохранено" in text for text in texts), texts)
+
+    def try_everything(self, button, handler) -> None:
+        """No way may lead to a second write. Buttons are enabled by force: their look must not matter."""
+        app = self.app
+        app.create_project(), app.create_task()
+        for action in (app.service.assign, app.service.simulate, app.service.mark_interrupted):
+            app.act(action)
+        handler()
+        if not isinstance(button.state, mock.Mock):
+            button.state(["!disabled"])
+            with mock.patch.object(app, "write", side_effect=app.write) as write:
+                button.invoke()  # what a mouse click ends with
+                app.root.tk.call("ttk::button::activate", button)  # what the space key calls
+                self.assertEqual(write.call_count, 2)
+            button.state(["disabled"])
+        app.root.update()
+
+    def test_error_at_any_step_after_commit(self):
+        run = ClaudeSimulator.run
+        for action in self.ACTIONS:
+            for name in self.faults(action):
+                with self.subTest(action=action, error=name):
+                    button, handler, added = self.prepare(action)
+                    self.dialog.reset_mock()
+                    before = self.counts()
+                    self.fill(action)
+                    outcome = RuntimeError("сбой") if action == "failed run" else run
+                    with mock.patch.object(ClaudeSimulator, "run", autospec=True, side_effect=outcome) as simulator:
+                        with self.broken(self.faults(action)[name]):
+                            self.click(button)
+                            self.assertTrue(self.app.locked)
+                            self.assert_told_as_saved()
+                            after = self.stored()
+                            self.assertEqual(tuple(b - a for a, b in zip(before, self.counts())), added)
+                            self.try_everything(button, handler)
+                            self.assertTrue(self.app.locked)
+                            self.app.rows.clear()
+                            self.click(self.app.refresh_button)  # the first recovery fails too
+                            self.assertTrue(self.app.locked)
+                            self.assert_told_as_saved()
+                            self.try_everything(button, handler)
+                            self.assertEqual(self.stored(), after)
+                        self.click(self.app.refresh_button)
+                        self.assertEqual(simulator.call_count, int("run" in action))
+                    self.assertFalse(self.app.locked)
+                    self.assertTrue(self.feedback().startswith("СОХРАНЕНО: "), self.feedback())
+                    self.assertNotIn("не удалось", self.feedback())
+                    self.assertEqual(self.app.root.title(), gui.TITLE)
+                    self.assertEqual(self.fields(), ("", "", ""))
+                    self.assertEqual(self.stored(), after)
+                    self.assertEqual(len(self.app.projects.get_children()), len(after[0]))
+                    self.assertFalse(self.saved_file.exists())
+                    self.app.project_name.set(f"После {self.count}")
+                    self.click(self.app.project_button)
+                    self.assertEqual(self.counts()[0], len(after[0]) + 1)
+
+    def test_all_channels_of_the_window_fail(self):
+        for writable in (True, False):
+            for action in self.ACTIONS:
+                with self.subTest(action=action, writable=writable):
+                    button, handler, added = self.prepare(action)
+                    before = self.counts()
+                    self.fill(action)
+                    if not writable:
+                        self.saved_file.mkdir()
+                    self.dialog.side_effect = self.inject
+                    with self.broken([(self.app.feedback, "insert"), (self.app.root, "title")]):
+                        self.click(button)
+                        self.assertTrue(self.app.locked)
+                        self.assertTrue(self.app.report.saved)
+                        after = self.stored()
+                        self.assertEqual(tuple(b - a for a, b in zip(before, self.counts())), added)
+                        self.click(self.app.refresh_button)
+                        self.try_everything(button, handler)
+                        self.assertTrue(self.app.locked)
+                        self.assertEqual(self.stored(), after)
+                    self.dialog.side_effect = None
+                    self.dialog.assert_called()
+                    if writable:
+                        lines = self.saved_file.read_text(encoding="utf-8").splitlines()
+                        self.assertEqual(len(lines), 2)
+                        number = len(after[0]) if action == "project" else len(after[1])
+                        for line in lines:
+                            self.assertRegex(line, rf"^\d\d\.\d\d\.\d{{4}} [\d:]{{8}}  СОХРАНЕНО: .*#{number}\b")
+                            self.assertNotIn("не сохранено", line)
+                        self.saved_file.unlink()
+                    else:
+                        self.assertEqual(list(self.saved_file.iterdir()), [])
+                        self.saved_file.rmdir()
+                    self.click(self.app.refresh_button)
+                    self.assertFalse(self.app.locked)
+                    self.assertTrue(self.feedback().startswith("СОХРАНЕНО: "))
+                    self.assertEqual(self.stored(), after)
+
+    def test_nested_calls_cannot_write(self):
+        """Tk may call a handler from inside a write, a refresh or an open dialog."""
+        for action in self.ACTIONS:
+            for place in ("write", "refresh", "dialog"):
+                with self.subTest(action=action, place=place):
+                    button, handler, added = self.prepare(action)
+                    before, calls = self.counts(), []
+                    self.fill(action)
+
+                    def nested() -> None:
+                        if not calls:
+                            calls.append(self.app.locked)
+                            handler(), self.app.create_project(), self.app.create_task()
+                            self.app.refresh(), self.app.open_selected()
+
+                    with contextlib.ExitStack() as stack:
+                        if place == "write":
+                            check = storage.check_database
+                            stack.enter_context(mock.patch.object(
+                                storage, "check_database", lambda db: (check(db), nested())))
+                        elif place == "refresh":
+                            insert = self.app.card.insert
+                            stack.enter_context(mock.patch.object(
+                                self.app.card, "insert", lambda *values: (insert(*values), nested())))
+                        else:
+                            self.dialog.side_effect = lambda *args, **kwargs: nested()
+                            stack.enter_context(self.broken([(self.app.feedback, "insert"), (self.app.root, "title")]))
+                        self.click(button)
+                    self.dialog.side_effect = None
+                    self.assertEqual(calls, [True])
+                    self.assertEqual(tuple(b - a for a, b in zip(before, self.counts())), added)
+                    self.assertEqual(self.app.locked, place == "dialog")
+                    self.click(self.app.refresh_button)
+                    self.assertFalse(self.app.locked)
+
+    def test_selection_does_not_unlock(self):
+        self.prepare("project")
+        self.fill("project")
+        with self.broken([(self.app.headline, "configure")]):
+            self.click(self.app.project_button)
+        self.app.projects.insert("", "end", iid="1", values=("x",))
+        self.app.projects.selection_set("1")
+        self.app.root.update()
+        self.assertTrue(self.app.locked)
+        self.assertTrue(self.feedback().startswith("СОХРАНЕНО: "))
+
+    def test_text_changed_by_the_user_is_kept(self):
+        self.prepare("task")
+        self.fill("task")
+        with self.broken([(self.app.store, "snapshot")]):
+            self.click(self.app.task_button)
+            self.app.task_title.set("Следующая")
+        self.click(self.app.refresh_button)
+        self.assertEqual(self.fields(), ("", "Следующая", ""))
+
+    def test_double_click_saves_once(self):
+        self.new_project()
+        self.new_task()
+        for button, before in ((self.app.buttons[Status.ASSIGNED], 1), (self.app.buttons[Status.RUNNING], 2)):
+            self.app.root.update()
+            button.event_generate("<Enter>")
+            for _ in range(2):
+                button.event_generate("<ButtonPress-1>", x=5, y=5)
+                button.event_generate("<ButtonRelease-1>", x=5, y=5)
+            self.app.root.update()
+            self.assertEqual(self.counts()[2], before + (1 if before == 1 else 2))
+
+    def test_ctrl_c_and_unexpected_errors_lock_the_window(self):
+        self.prepare("project")
+        self.fill("project")
+        with mock.patch.object(self.app.store, "snapshot", side_effect=KeyboardInterrupt):
+            self.click(self.app.project_button)
+        self.assertTrue(self.app.locked)
+        self.assertTrue(self.feedback().startswith("СОХРАНЕНО: "), self.feedback())
+        after = self.stored()
+        self.app.create_project()
+        self.assertEqual(self.stored(), after)
+        self.click(self.app.refresh_button)
+        self.assertEqual((self.app.locked, self.fields()), (False, ("", "", "")))
+
+        def surprise():
+            raise RuntimeError("неожиданно")
+
+        self.app.root.after_idle(surprise)
+        self.app.root.update()
+        self.assertTrue(self.app.locked)
+        self.assertIn("неожиданно", self.feedback())
+        self.assert_empty_and_locked()
+        self.click(self.app.refresh_button)
+        self.assertFalse(self.app.locked)
+
+    def test_error_reported_by_tk_during_a_refresh_is_not_overlooked(self):
+        self.prepare("project")
+        insert = self.app.card.insert
+        with mock.patch.object(self.app.card, "insert", lambda *values: (
+                insert(*values), self.app.busy and values[1] and self.app.fail(tk.TclError("injected")))):
+            self.click(self.app.refresh_button)
+        self.assertTrue(self.app.locked)
+        self.click(self.app.refresh_button)
+        self.assertFalse(self.app.locked)
+
+    def test_ctrl_c_during_the_run_is_recorded_and_told(self):
+        button, _, _ = self.prepare("run")
+        with mock.patch.object(ClaudeSimulator, "run", side_effect=KeyboardInterrupt):
+            self.click(button)
+        self.assertTrue(self.app.locked)
+        self.assertRegex(self.feedback(), r"^СОХРАНЕНО: задача #\d+: прервана")
+        self.click(self.app.refresh_button)
+        self.assertIn("Прервана", self.card()[0])
+
+    def test_unsaved_result_cannot_lead_to_a_second_run(self):
+        button, handler, _ = self.prepare("run")
+        before, change = self.counts(), self.app.store.change
+
+        def broken(task_id, to, *args, **fields):
+            if to is Status.COMPLETED:
+                raise sqlite3.OperationalError("disk full")
+            return change(task_id, to, *args, **fields)
+
+        with mock.patch.object(self.app.store, "change", side_effect=broken), \
+                self.broken([(self.app.history, "insert")]):
+            self.click(button)
+            self.assertRegex(self.feedback(), r"^СОХРАНЕНО: запуск задачи #\d+\. Итог не сохранён\..*disk full")
+            self.try_everything(button, handler)
+        self.click(self.app.refresh_button)
+        self.assertEqual(self.enabled(), {Status.INTERRUPTED})
+        handler()
+        self.assertEqual(self.counts()[2] - before[2], 1)
+
+    def test_error_before_commit_keeps_the_text_and_can_be_repeated(self):
+        for action in ("project", "task"):
+            with self.subTest(action):
+                button, _, added = self.prepare(action)
+                before = self.counts()
+                self.fill(action)
+                fields = self.fields()
+                with mock.patch.object(storage, "check_database", side_effect=sqlite3.OperationalError("disk full")):
+                    self.click(button)
+                    self.assertTrue(self.app.locked)
+                    self.assertTrue(self.feedback().startswith("ОШИБКА: не сохранено: "), self.feedback())
+                    self.click(self.app.refresh_button)
+                    self.assertTrue(self.app.locked)
+                self.assertEqual((self.counts(), self.fields()), (before, fields))
+                self.click(self.app.refresh_button)
+                self.assertFalse(self.app.locked)
+                self.assertTrue(self.feedback().startswith("ОШИБКА: не сохранено: "), self.feedback())
+                self.click(button)
+                self.assertEqual(tuple(b - a for a, b in zip(before, self.counts())), added)
+                self.assertFalse(self.saved_file.exists())
+
+
+    def test_damage_in_another_task_stops_every_button(self):
+        victim = self.app.store.create_task(self.app.store.create_project("Чужой").id, "Другая", "").id
+        for action in self.ACTIONS:
+            last = "(SELECT max(id) FROM events)"
+            for name, damage, repair, place in (
+                    ("history", f"UPDATE events SET from_status = 'running' WHERE task_id = {victim}",
+                     f"UPDATE events SET from_status = NULL WHERE task_id = {victim}", f"задача #{victim}, событие #1"),
+                    ("gap", f"UPDATE events SET id = id + 1 WHERE id = {last}",
+                     f"UPDATE events SET id = id - 1 WHERE id = {last}", "общая история")):
+                with self.subTest(action=action, damage=name):
+                    button, handler, added = self.prepare(action)
+                    self.fill(action)
+                    before = self.counts()
+                    self.outside(damage)
+                    self.click(button)
+                    self.assertRegex(self.feedback(), f"^ОШИБКА: не сохранено: .*{place}")
+                    self.assert_empty_and_locked()
+                    self.try_everything(button, handler)
+                    self.click(self.app.refresh_button)
+                    self.assertTrue(self.app.locked)
+                    self.assertEqual(self.counts(), before)
+                    self.outside(repair)
+                    self.click(self.app.refresh_button)
+                    self.assertFalse(self.app.locked)
+                    self.click(button)
+                    self.assertEqual(tuple(b - a for a, b in zip(before, self.counts())), added)
+
+
+class DamageTest(WindowCase):
+    """T3-01 and text fields, through the window."""
+
+    def test_damage_in_another_task_stops_the_buttons_until_it_is_repaired(self):
+        self.new_project()
+        self.new_task("Первая")
+        self.app.store.create_task(1, "Вторая", "")
+        self.outside("UPDATE tasks SET status = 'bogus' WHERE id = 2")
+        before = self.stored()
+        for button in (self.app.buttons[Status.ASSIGNED], self.app.refresh_button):
+            self.click(button)
+            self.assertIn("задача #2: неизвестное состояние 'bogus'", self.feedback())
+            self.assert_empty_and_locked()
+        self.app.create_project(), self.app.create_task(), self.app.act(self.app.service.assign)
+        self.assertEqual(self.stored(), before)
+        self.outside("UPDATE tasks SET status = 'created' WHERE id = 2")
+        self.click(self.app.refresh_button)
+        self.assertEqual(len(self.app.tasks.get_children()), 2)
+        self.click(self.app.buttons[Status.ASSIGNED])
+        self.assertIn("назначена", self.feedback())
+
+    def test_bytes_in_the_description_are_reported_with_the_task(self):
+        self.new_project()
+        self.new_task()
+        self.outside("UPDATE tasks SET description = x'41'")
+        self.click(self.app.refresh_button)
+        self.assertIn("задача #1: в поле description не текст", self.feedback())
+        self.assert_empty_and_locked()
+
+
 class MainTest(unittest.TestCase):
-    def test_main_creates_the_database_and_opens_the_window(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "atm.db"
-            seen = []
-
-            def loop(root, *args):
-                root.update()
-                seen.append(root.title())
-                root.tk.call(*root.tk.splitlist(root.protocol("WM_DELETE_WINDOW")))
-
-            try:
-                tk.Tk().destroy()
-            except tk.TclError as error:
-                self.skipTest(f"no display: {error}")
-            with mock.patch("sys.argv", ["atm_app", str(path)]), mock.patch.object(tk.Tk, "mainloop", loop):
-                gui.main()
-            self.assertEqual(len(seen), 1)
-            self.assertTrue(path.exists())
-
-    def run_main(self, path: Path, answer: bool | None = None) -> tuple[mock.Mock, mock.Mock, int]:
-        """Start the application on this path. Returns the question, the error box and the number of opened windows."""
+    def run_main(self, path: Path, answer: bool = False) -> tuple[mock.Mock, mock.Mock, mock.Mock, int]:
+        """Start the application on this path. Returns the question, the message, the error and the opened windows."""
         opened = []
 
         def loop(root, *args):
@@ -428,39 +831,73 @@ class MainTest(unittest.TestCase):
         except tk.TclError as error:
             self.skipTest(f"no display: {error}")
         with mock.patch("sys.argv", ["atm_app", str(path)]), mock.patch.object(tk.Tk, "mainloop", loop), \
+                mock.patch.object(storage, "SIDECAR_WAIT", 0), \
                 mock.patch.object(gui.messagebox, "askyesno", return_value=answer) as asked, \
+                mock.patch.object(gui.messagebox, "showinfo") as told, \
+                mock.patch.object(gui.messagebox, "showwarning", told), \
                 mock.patch.object(gui.messagebox, "showerror") as failed, contextlib.suppress(SystemExit):
             gui.main()
         self.assertIn(opened, ([], ["normal"]))
-        return asked, failed, len(opened)
+        return asked, told, failed, len(opened)
 
-    def test_empty_file_is_used_only_after_an_informed_yes(self):
+    def test_first_run_creates_the_database_and_the_second_opens_it(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "atm.db"
-            path.touch()
-            asked, failed, windows = self.run_main(path, False)
-            self.assertEqual((windows, path.read_bytes(), list(Path(folder).iterdir())), (0, b"", [path]))
-            asked.assert_called_once()
-            failed.assert_not_called()
-            self.assertEqual(asked.call_args.kwargs["default"], "no")
-            self.assertIn(str(path), asked.call_args.args[1])
-            self.assertIn("могли быть потеряны", asked.call_args.args[1])
-            asked, failed, windows = self.run_main(path, True)
-            self.assertEqual((asked.call_count, failed.call_count, windows), (1, 0, 1))
-            asked, failed, windows = self.run_main(path)
-            self.assertEqual((asked.call_count, failed.call_count, windows), (0, 0, 1))
+            path = Path(folder).resolve() / "atm.db"
+            asked, told, failed, windows = self.run_main(path)
+            self.assertEqual((asked.call_count, told.call_count, failed.call_count, windows), (0, 1, 0, 0))
+            self.assertIn(str(path), told.call_args.args[1])
+            self.assertIn("Запустите ATM ещё раз", told.call_args.args[1])
+            asked, told, failed, windows = self.run_main(path)
+            self.assertEqual((asked.call_count, told.call_count, failed.call_count, windows), (0, 0, 0, 1))
 
-    def test_leftover_sqlite_file_is_reported_without_a_question(self):
-        for suffix in SIDECARS:
+    def test_file_that_appears_during_creation_is_named(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path, link = Path(folder).resolve() / "atm.db", storage.os.link
+
+            def linked(source, target):
+                link(source, target)
+                path.with_name("atm.db-journal").write_bytes(b"theirs")
+
+            with mock.patch.object(storage.os, "link", linked):
+                told = self.run_main(path)[1]
+            self.assertIn("рядом появился файл: atm.db-journal", told.call_args.args[1])
+            self.assertEqual(path.with_name("atm.db-journal").read_bytes(), b"theirs")
+
+    def test_empty_file_is_refused_without_a_question(self):
+        for suffix in ("", *SIDECARS):
             with self.subTest(suffix), tempfile.TemporaryDirectory() as folder:
-                path, leftover = Path(folder) / "atm.db", Path(folder) / f"atm.db{suffix}"
+                path = Path(folder).resolve() / "atm.db"
                 path.touch()
-                leftover.write_bytes(b"leftover" * 100)
-                asked, failed, windows = self.run_main(path, True)
-                self.assertEqual((asked.call_count, failed.call_count, windows), (0, 1, 0))
-                self.assertIn(leftover.name, failed.call_args.args[1])
-                self.assertEqual((path.read_bytes(), leftover.read_bytes()), (b"", b"leftover" * 100))
-                self.assertEqual(len(list(Path(folder).iterdir())), 2)
+                if suffix:
+                    path.with_name(path.name + suffix).write_bytes(b"leftover")
+                before = {each.name: each.read_bytes() for each in Path(folder).iterdir()}
+                asked, told, failed, windows = self.run_main(path, True)
+                self.assertEqual((asked.call_count, told.call_count, failed.call_count, windows), (0, 0, 1, 0))
+                self.assertIn("могли быть потеряны", failed.call_args.args[1])
+                self.assertEqual({each.name: each.read_bytes() for each in Path(folder).iterdir()}, before)
+
+    def test_recovery_needs_consent_and_leaves_the_old_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / "atm.db"
+            create_database(path)
+            store = Store(path)
+            store.create_project("Демо")
+            store.close()
+            path.with_name("atm.db-journal").touch()
+            before = {each.name: each.read_bytes() for each in Path(folder).iterdir()}
+            asked, told, failed, windows = self.run_main(path, False)
+            self.assertEqual((asked.call_count, told.call_count, failed.call_count, windows), (1, 0, 0, 0))
+            self.assertEqual(asked.call_args.kwargs["default"], "no")
+            self.assertIn("atm.db-journal", asked.call_args.args[1])
+            self.assertEqual({each.name: each.read_bytes() for each in Path(folder).iterdir()}, before)
+            asked, told, failed, windows = self.run_main(path, True)
+            self.assertEqual((asked.call_count, told.call_count, failed.call_count, windows), (1, 1, 0, 0))
+            after = {each.name: each.read_bytes() for each in Path(folder).iterdir()}
+            self.assertEqual({name: after.pop(name) for name in before}, before)
+            (name,) = after
+            self.assertIn(name, told.call_args.args[1])
+            self.assertIn("Проектов: 1, задач: 0, событий: 0", told.call_args.args[1])
+            self.assertEqual(self.run_main(Path(folder) / name)[3], 1)
 
     def test_refused_database_is_reported(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -1,25 +1,60 @@
 """The ATM window: python -B -m atm_app [database file]"""
 import argparse
+import contextlib
+import sys
 import tkinter as tk
 import traceback
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from tkinter import font, messagebox, ttk
 
 from .model import TRANSITIONS, Event, Project, Snapshot, Status, Task
 from .service import Service
-from .store import EmptyDatabase, Store
+from .store import NeedsRecovery, Store, create_database, exists, recover_database
 
 BANNER = "SIMULATION ONLY \N{EM DASH} NO REAL AGENTS OR PROVIDER ACCOUNTS ARE CONNECTED."
 DEFAULT_DATABASE = Path(__file__).resolve().parent.parent / "data" / "atm.db"
 NAMES = {Status.CREATED: "Создана", Status.ASSIGNED: "Назначена", Status.RUNNING: "Выполняется",
          Status.COMPLETED: "Завершена (симуляция)", Status.FAILED: "Ошибка", Status.INTERRUPTED: "Прервана"}
 FONT = ("Segoe UI", 10)
-EMPTY_FILE = ("Файл базы существует, но он пуст:\n{path}\n\n"
-              "Если раньше в нём были проекты ATM, они могли быть потеряны. "
-              "Тогда нажмите «Нет» и поищите резервную копию: файл останется как есть.\n\n"
-              "«Да» начнёт в этом файле новую базу без прежних проектов. Начать новую базу?")
+TITLE = "ATM \N{EM DASH} только симуляция"
+CREATED = "Новая база создана:\n{path}\n\nЗапустите ATM ещё раз, чтобы начать работу."
+CREATED_BESIDE = ("Новая база создана:\n{path}\n\nНо рядом появился файл: {names}. ATM её не открывал. "
+                  "Не удаляйте файл, пока не выясните, какая программа его создала.")
+RECOVER = ("База:\n{path}\n\n{found} Закройте другие окна ATM.\n\n"
+           "Восстановить данные в новый файл рядом? Исходные файлы не изменятся.")
+RECOVERED = ("Данные сохранены в новый файл:\n{new.path}\n\n"
+             "Проектов: {new.projects}, задач: {new.tasks}, событий: {new.events}. Проверьте, что это похоже на "
+             "правду: ATM не может полностью доказать, что файлы рядом относились именно к этой базе.\n\n"
+             "Исходные файлы не изменены. Чтобы вернуть прежнее имя, перенесите старую базу вместе с файлами -journal, "
+             "-wal и -shm в другую папку и переименуйте новый файл. Затем запустите ATM снова.")
+
+
+@dataclass(frozen=True)
+class Report:
+    """What the window tells about the last action. saved is None if the message is not about a write."""
+    text: str
+    good: bool = True
+    saved: bool | None = None
+
+
+@dataclass(frozen=True)
+class Input:
+    """A field whose text has been sent to the database. It is cleared only if the user has not changed it since."""
+    read: Callable[[], str]
+    clear: Callable[[], None]
+    sent: str
+
+    def forget(self) -> None:
+        if self.read() == self.sent:
+            self.clear()
+
+
+def log(error: BaseException) -> None:
+    with contextlib.suppress(Exception):  # there is no stderr without a console
+        traceback.print_exception(error)
 
 
 def local_time(text: str) -> str:
@@ -57,12 +92,21 @@ def history_text(events: list[Event]) -> str:
 class App:
     def __init__(self, root: tk.Tk, service: Service, path: Path) -> None:
         self.root, self.service, self.store = root, service, service.store
-        self.ready = False  # the window shows what is in the database; without this nothing may be written
+        # While locked, nothing may be written. Only the last line of reload() unlocks, after a complete refresh
+        self.locked = True
+        self.busy = False  # a write or a refresh is running; Tk must not start another refresh inside it
+        self.report = Report("Создайте первый проект.")
+        self.unseen: tuple[int, int | None] | None = None  # project and task that are saved but not yet shown
+        self.sent: tuple[Input, ...] = ()  # fields of the action that is running
+        self.inputs: tuple[Input, ...] = ()  # fields of a saved action, still to be cleared
+        self.failed = False  # Tk has reported an error since the last refresh began
+        service.committed = self.task_committed
+        self.fallback = path.with_name(path.name + "-saved.txt")
         self.wanted: tuple[int | None, int | None] = None, None  # project and task to show at the next refresh
         self.task: Task | None = None  # the task on the card
         self.rows: dict[ttk.Treeview, dict[str, tuple[str, ...]]] = {}
 
-        root.title("ATM \N{EM DASH} только симуляция")
+        root.title(TITLE)
         scale = max(root.tk.call("tk", "scaling") / (96 / 72), 1)  # 1 is Windows at 100 %
         limit = root.winfo_screenwidth(), root.winfo_screenheight()
         root.geometry("x".join(str(min(int(size * scale), most)) for size, most in zip((1100, 700), limit)))
@@ -86,14 +130,10 @@ class App:
             body.columnconfigure(column, weight=weight, uniform="body")
             build(body).grid(row=0, column=column, sticky="nsew", padx=3)
 
-        problem = self.load(None, None)
-        last = next(reversed(self.rows[self.projects]), None)
-        if last:
-            problem = self.load(int(last), None)
-        if problem:
-            self.say_unread(problem)
-        else:
-            self.say("Выберите проект и задачу." if last else "Создайте первый проект.")
+        if self.reload() and self.rows[self.projects]:
+            self.wanted = int(next(reversed(self.rows[self.projects]))), None
+            self.report = Report("Выберите проект и задачу.")
+            self.reload()
 
     def build_projects(self, parent: tk.Misc) -> ttk.LabelFrame:
         frame = ttk.LabelFrame(parent, text="Проекты (синтетические)", padding=6)
@@ -184,41 +224,98 @@ class App:
         self.feedback.configure(bg="#e3f1e3" if good else "#f8d7d7", fg="#1d4d1d" if good else "#7a1212")
 
     def fail(self, error: BaseException) -> None:
-        traceback.print_exception(error)
-        self.say(f"ОШИБКА: {describe(error)}", False)
+        """An error that nobody expected, reported by Tk. The window may be half drawn, so it must be refreshed."""
+        self.locked = self.failed = True
+        log(error)
+        self.show_failure(error)
 
-    def say_unread(self, error: Exception, earlier: str = "") -> None:
-        self.say(f"{earlier}ОШИБКА: базу прочитать не удалось: {describe(error)}\n"
-                 "Действия отключены. Нажмите «Обновить».", False)
+    def show_failure(self, error: BaseException) -> None:
+        self.blank()
+        if self.report.saved:
+            text = (f"{self.report.text}\nНо экран обновить не удалось: {describe(error)}. "
+                    "Не повторяйте действие, нажмите «Обновить».")
+        elif self.report.saved is False:
+            text = f"{self.report.text}\nЭкран обновить тоже не удалось: {describe(error)}. Нажмите «Обновить»."
+        else:
+            text = f"ОШИБКА: экран обновить не удалось: {describe(error)}\nДействия отключены. Нажмите «Обновить»."
+        self.announce(text)
 
-    def load(self, project_id: int | None, task_id: int | None) -> Exception | None:
-        """Read everything first and draw it only then. After a failed read the window is empty and cannot write."""
-        self.wanted = project_id, task_id
+    def announce(self, text: str) -> None:
+        """Try one channel after another until one works. None of them unlocks the window."""
+        with contextlib.suppress(Exception):
+            print(text, file=sys.stderr)
+        line = " ".join(text.split())
+        for channel in (lambda: self.say(text, False), lambda: self.root.title(line),
+                        lambda: messagebox.showerror("ATM", text, parent=self.root)):
+            try:
+                return channel()
+            except Exception as error:
+                log(error)
+        if self.report.saved:  # Tk is of no use any more, and the user must learn that the action was saved
+            try:
+                with open(self.fallback, "a", encoding="utf-8", errors="backslashreplace") as file:
+                    file.write(f"{datetime.now():%d.%m.%Y %H:%M:%S}  {line}\n")
+            except Exception as error:
+                log(error)
+
+    def blank(self) -> None:
+        """Remove what may be out of date. Each step is tried even if the others fail; the lock does not need them."""
+        self.task = None
+        self.rows.clear()  # drawing may have stopped half-way, so the next attempt must not trust the lists
+        for step in (lambda: self.projects.delete(*self.projects.get_children()),
+                     lambda: self.tasks.delete(*self.tasks.get_children()),
+                     lambda: self.headline.configure(text="Нет данных"),
+                     lambda: self.put(self.card, ""), lambda: self.put(self.history, ""),
+                     *(lambda button=button: button.state(["disabled"])
+                       for button in (self.project_button, self.task_button, *self.buttons.values()))):
+            try:
+                step()
+            except Exception as error:
+                log(error)
+
+    def reload(self) -> bool:
+        """Show the database. The window stays locked unless every step succeeds, so unlocking is the last line."""
+        if self.busy:
+            return False
+        self.locked = self.busy = True
+        self.failed = False
         try:
-            shown = self.store.snapshot(project_id, task_id)
+            shown = self.store.snapshot(*self.wanted)
+            if self.unseen and self.unseen != (shown.project and shown.project.id, shown.task and shown.task.id):
+                raise LookupError("в прочитанной базе нет сохранённой записи")
+            for each in self.inputs:
+                each.forget()
             self.draw(shown)
             self.wanted = shown.project.id if shown.project else None, shown.task.id if shown.task else None
+            self.root.title(TITLE)  # a failure may have been reported there
+            self.say(self.report.text, self.report.good)
+            self.enable(shown)
+            if self.failed:
+                raise RuntimeError("во время обновления произошла ошибка окна")
         except Exception as error:
-            traceback.print_exception(error)
-            self.draw(None)
-            return error
-        return None
+            log(error)
+            self.show_failure(error)
+            return False
+        finally:
+            self.busy = False
+        self.unseen, self.inputs = None, ()
+        self.locked = False
+        return True
 
-    def draw(self, shown: Snapshot | None) -> None:
-        self.ready = shown is not None
-        self.task = shown.task if shown else None
-        project = shown.project if shown else None
-        self.fill(self.projects, {str(each.id): (each.name,) for each in shown.projects} if shown else {}, project)
-        self.fill(self.tasks, {str(each.id): (each.title, NAMES[each.status]) for each in shown.tasks} if shown else {},
-                  self.task)
+    def draw(self, shown: Snapshot) -> None:
+        self.task = shown.task
+        self.fill(self.projects, {str(each.id): (each.name,) for each in shown.projects}, shown.project)
+        self.fill(self.tasks, {str(each.id): (each.title, NAMES[each.status]) for each in shown.tasks}, shown.task)
+        self.headline.configure(text=f"#{shown.task.id} \N{EM DASH} {NAMES[shown.task.status]}" if shown.task
+                                else "Задача не выбрана")
+        self.put(self.card, card_text(shown.project, shown.task))
+        self.put(self.history, history_text(shown.events))
+
+    def enable(self, shown: Snapshot) -> None:
         for button in (self.project_button, self.task_button):
-            button.state(["!disabled" if self.ready else "disabled"])
+            button.state(["!disabled"])
         for target, button in self.buttons.items():
-            button.state(["!disabled" if self.task and target in TRANSITIONS[self.task.status] else "disabled"])
-        self.headline.configure(text=f"#{self.task.id} \N{EM DASH} {NAMES[self.task.status]}" if self.task
-                                else "Задача не выбрана" if shown else "Нет данных")
-        self.put(self.card, card_text(project, self.task))
-        self.put(self.history, history_text(shown.events) if shown else "")
+            button.state(["!disabled" if shown.task and target in TRANSITIONS[shown.task.status] else "disabled"])
 
     def fill(self, table: ttk.Treeview, rows: dict[str, tuple[str, ...]], chosen: Project | Task | None) -> None:
         """Touch the list only if it differs: every change of the selection makes Tk call open_selected again."""
@@ -234,74 +331,97 @@ class App:
             table.see(selection[0])
 
     def open_selected(self) -> None:
-        """Only reads. Opening a card never changes or starts a task."""
-        if self.ready:  # an emptied window waits for the user to refresh it
-            chosen = self.selected(self.projects), self.selected(self.tasks)
-            # Tk also calls this after each redraw. The report about the action that led to it must stay readable
-            earlier = self.feedback.get("1.0", "end-1c") + "\n" if chosen == self.wanted else ""
-            problem = self.load(*chosen)
-            if problem:
-                self.say_unread(problem, earlier)
+        """Only reads. Opening a card never changes or starts a task.
+
+        Tk also calls this after each redraw. The report about the action that led to it stays on the screen.
+        """
+        if not self.locked:
+            self.wanted = self.selected(self.projects), self.selected(self.tasks)
+            self.reload()
 
     def refresh(self) -> None:
-        problem = self.load(*self.wanted)
-        if problem:
-            self.say_unread(problem)
-        else:
-            self.say("Экран обновлён.")
+        if self.busy:
+            return
+        if not (self.locked and self.report.saved is not None):  # an outcome that has not been shown properly stays
+            self.report = Report("Экран обновлён.")
+        self.reload()
 
-    def save(self, action: Callable[[], Project | Task]) -> Project | Task | None:
-        """Write to the database. None means that the action failed and the user has been told so."""
-        if not self.ready:  # the buttons are disabled too; an unseen earlier change must not be repeated blindly
-            self.say("ОШИБКА: ничего не сделано, экран не обновлён. Сначала нажмите «Обновить».", False)
-            return None
+    def write(self, action: Callable[[], object], inputs: tuple[Input, ...] = ()) -> None:
+        """The only way from the window to a change of the database.
+
+        The lock is set before the write, so nothing that Tk calls meanwhile can start another one. The buttons are
+        disabled too, but only as a hint.
+        """
+        if self.locked:
+            return self.refuse()
+        self.locked, self.busy, self.sent = True, True, inputs
+        self.report = Report("ОШИБКА: действие прервано, не сохранено", False, False)
         try:
-            return action()
+            action()
         except Exception as error:
-            traceback.print_exception(error)
-            reason = getattr(error, "__notes__", ["не сохранено"])[0]
-            text = f"ОШИБКА: {reason}: {describe(error)}"
-            problem = self.load(*self.wanted)  # the task may have been changed elsewhere, or partly by this action
-            if problem:
-                text += f"\nЭкран обновить тоже не удалось: {describe(problem)}. Нажмите «Обновить»."
-            self.say(text, False)
-            return None
+            log(error)
+            if self.report.saved:  # the run is recorded, its result is not
+                self.report = replace(self.report, text=f"{self.report.text} Причина: {describe(error)}")
+            else:
+                reason = getattr(error, "__notes__", ["не сохранено"])[0]
+                self.report = Report(f"ОШИБКА: {reason}: {describe(error)}", False, False)
+        finally:
+            self.busy = False
+        self.reload()
 
-    def saved(self, project_id: int, task_id: int | None, text: str, good: bool = True) -> None:
-        """Called after a successful write. From here on only the screen can fail, never the saved change."""
-        problem = self.load(project_id, task_id)
-        if problem:
-            self.say(f"СОХРАНЕНО: {text}\nНо экран обновить не удалось: {describe(problem)}. "
-                     "Не повторяйте действие, нажмите «Обновить».", False)
+    def refuse(self) -> None:
+        try:
+            if self.report.saved:
+                self.say(f"{self.report.text}\nПовтор отклонён, ничего не сделано: экран ещё не обновлён. "
+                         "Нажмите «Обновить».", False)
+            else:
+                self.say("ОШИБКА: ничего не сделано, экран не обновлён. Сначала нажмите «Обновить».", False)
+        except Exception as error:
+            log(error)
+
+    def committed(self, project_id: int, task_id: int | None, text: str, good: bool = True) -> None:
+        """Called right after COMMIT. Touches no widget: from here on only the screen can fail, not the change."""
+        self.report = Report(f"СОХРАНЕНО: {text}", good, True)
+        self.unseen = self.wanted = project_id, task_id
+        self.inputs = self.sent
+
+    def task_committed(self, task: Task) -> None:
+        if task.status is Status.RUNNING:
+            self.committed(task.project_id, task.id, f"запуск задачи #{task.id}. Итог не сохранён.", False)
         else:
-            self.say(text, good)
+            self.committed(task.project_id, task.id, f"задача #{task.id}: {NAMES[task.status].lower()}.",
+                           task.status not in (Status.FAILED, Status.INTERRUPTED))
 
     def create_project(self) -> None:
-        project = self.save(lambda: self.store.create_project(self.project_name.get()))
-        if project:
-            self.project_name.set("")
-            self.saved(project.id, None, f"Проект #{project.id} создан: {project.name}")
+        name = self.project_name.get()
+
+        def action() -> None:
+            project = self.store.create_project(name)
+            self.committed(project.id, None, f"проект #{project.id} создан: {project.name}")
+
+        self.write(action, (Input(self.project_name.get, lambda: self.project_name.set(""), name),))
 
     def create_task(self) -> None:
         project_id = self.wanted[0]
-        if self.ready and project_id is None:
-            return self.say("ОШИБКА: сначала выберите или создайте проект", False)
-        task = self.save(lambda: self.store.create_task(project_id, self.task_title.get(),
-                                                        self.description.get("1.0", "end-1c")))
-        if task:
-            self.task_title.set("")
-            self.description.delete("1.0", "end")
-            self.saved(project_id, task.id, f"Задача #{task.id} создана. Ничего не запущено.")
+        title, description = self.task_title.get(), self.read_description()
+
+        def action() -> None:
+            if project_id is None:
+                raise ValueError("сначала выберите или создайте проект")
+            task = self.store.create_task(project_id, title, description)
+            self.committed(project_id, task.id, f"задача #{task.id} создана. Ничего не запущено.")
+
+        self.write(action, (Input(self.task_title.get, lambda: self.task_title.set(""), title),
+                            Input(self.read_description, lambda: self.description.delete("1.0", "end"), description)))
+
+    def read_description(self) -> str:
+        return self.description.get("1.0", "end-1c")
 
     def act(self, action: Callable[[int], Task]) -> None:
         """Do one action on the task that the card shows."""
         shown = self.task
-        if self.ready and shown is None:
-            return
-        task = self.save(lambda: action(shown.id))
-        if task:
-            self.saved(task.project_id, task.id, f"Задача #{task.id}: {NAMES[task.status].lower()}.",
-                       task.status not in (Status.FAILED, Status.INTERRUPTED))
+        if self.locked or shown:
+            self.write(lambda: action(shown.id))
 
     def close(self) -> None:
         self.store.close()
@@ -309,33 +429,42 @@ class App:
 
 
 def open_store(root: tk.Tk, path: Path) -> Store | None:
-    """None if the user refused to start a new database in an existing empty file."""
+    """None if there is nothing to open in this run, and the user has been told why."""
+    if not exists(path):
+        names = create_database(path)
+        text = CREATED_BESIDE if names else CREATED
+        (messagebox.showwarning if names else messagebox.showinfo)(
+            "ATM", text.format(path=path, names=", ".join(names)), parent=root)
+        return None
     try:
         return Store(path)
-    except EmptyDatabase:
-        if not messagebox.askyesno("ATM", EMPTY_FILE.format(path=path), icon="warning", default="no", parent=root):
-            return None
-        return Store(path, confirmed_empty=True)
+    except NeedsRecovery as found:
+        names = ", ".join(found.names)
+        why = (f"Рядом с базой есть {names}. Обычно они остаются после сбоя во время записи." if names
+               else "Другая программа перевела базу в режим WAL, ATM в нём не работает.")
+    if messagebox.askyesno("ATM", RECOVER.format(path=path, found=why), icon="warning", default="no", parent=root):
+        messagebox.showinfo("ATM", RECOVERED.format(new=recover_database(path)), parent=root)
+    return None
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="atm_app", description="ATM: local application, simulation only.")
     parser.add_argument("database", type=Path, nargs="?", default=DEFAULT_DATABASE,
-                        help="database file, created if missing (default: data/atm.db in the application folder)")
-    path = parser.parse_args().database.absolute()
+                        help="database file; if missing, it is created and the next run opens it "
+                             "(default: data/atm.db in the application folder)")
+    path = parser.parse_args().database.resolve()
     root = tk.Tk()
     root.withdraw()
     try:
         if path == DEFAULT_DATABASE:
-            path.parent.mkdir(exist_ok=True)
+            path.parent.mkdir(mode=0o755, exist_ok=True)
         store = open_store(root, path)
     except Exception as error:
-        messagebox.showerror("ATM", f"Не удалось открыть базу данных:\n{path}\n\n{error}", parent=root)
+        messagebox.showerror("ATM", f"Не удалось открыть базу данных:\n{path}\n\n{describe(error)}", parent=root)
         root.destroy()
         raise SystemExit(1)
     if store is None:
-        root.destroy()
-        raise SystemExit(1)
+        return root.destroy()
     App(root, Service(store), path)
     root.deiconify()
     root.mainloop()
