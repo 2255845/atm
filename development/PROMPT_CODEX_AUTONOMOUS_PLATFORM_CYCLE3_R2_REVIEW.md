@@ -6,7 +6,7 @@ This is **Cycle 3, Codex review R2**, following Claude T2. It is the second inde
 
 This is an **independent review only**. Do not edit source, tests, reports, documentation, or repository configuration. Do not create commits, branches, PRs, or tags. Do not merge, release, deploy, or launch any agent. Do not modify the working tree. Do not use the prohibited `_AI_TEAM` directory.
 
-The owner authorizes direct `git` and GitHub CLI (`git`, `gh`) for review/read-only inspection only in this task. No push or write action is authorized or needed.
+The owner authorizes direct `git` and GitHub CLI (`git`, `gh`) for this task, including creating the named review branch and committing/pushing the review report only. This does not authorize source edits, PR, merge, release or deployment.
 
 ## Repository and exact review target
 
@@ -207,10 +207,12 @@ Rules:
 - Keep the four NTFS link tests open if they did not actually run and pass; clearly distinguish this project release gate from the code-review verdict.
 - Explain any disagreement with the author's conclusions using exact file/function/test references.
 
-## Required report
+## Required report and publication
 
 Create a single review report:
 `development/CODEX_AUTONOMOUS_PLATFORM_CYCLE3_R2_REVIEW.md`
+
+Publish the report only on the dedicated branch `development/autonomous-atm-cycle3-r2-review`, created from the verified tip of `development/autonomous-atm-cycle3-t2`. Do not modify the T2 branch. Commit only the review report file and push only this named review branch. The owner authorizes `git add`, `git commit`, and `git push` for this report-only publication. Do not push source/test changes, do not push to main, and do not create a PR or merge. Before committing, inspect `git status` and the complete diff; verify that the only changed file is the review report. If the branch already exists, inspect it and stop if it has unexpected history or content; never overwrite or force-push.
 
 The report must include:
 1. exact base, implementation commit and report commit; branch graph verification;
@@ -228,7 +230,7 @@ The report must include:
 13. unresolved risks, owner decisions and release gates;
 14. an explicit statement that no source or test files were changed.
 
-Commit and push the report only if the repository's existing review workflow explicitly authorizes publication to a named review branch. Otherwise leave it as a local report and state that no commit/push was performed. No source edits under any circumstances.
+After publishing, record the exact T2 base commit, review branch name, report commit SHA, and report URL. No source edits under any circumstances.
 
 ## Stop conditions
 
