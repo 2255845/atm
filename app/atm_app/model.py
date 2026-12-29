@@ -58,3 +58,13 @@ class Event:
     from_status: Status | None
     to_status: Status
     note: str
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """What the window shows at one moment: all projects, and the selected project and task if they exist."""
+    projects: list[Project]
+    project: Project | None
+    tasks: list[Task]
+    task: Task | None
+    events: list[Event]

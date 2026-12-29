@@ -2,13 +2,14 @@
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .model import SIMULATED, TRANSITIONS, Event, InvalidTransition, Project, Status, Task
+from .model import SIMULATED, TRANSITIONS, Event, InvalidTransition, Project, Snapshot, Status, Task
 
 APPLICATION_ID = 0x41544D50  # "ATMP": differs from the prototype, so neither can open the other's file
 SCHEMA_VERSION = 1
+SIDECARS = ("-journal", "-wal", "-shm")  # files that SQLite keeps next to a database
 SCHEMA = (
     """CREATE TABLE projects(
         id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)""",
@@ -37,17 +38,72 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
+class EmptyDatabase(Exception):
+    """The file exists but has no content. Only the user can decide to start a new database in it."""
+
+
+def is_new(path: Path, confirmed_empty: bool) -> bool:
+    """Decide before SQLite touches the path, because SQLite deletes a journal that lies next to an empty file."""
+    exists = path.exists()
+    if exists and path.stat().st_size:
+        return False
+    sidecars = [name for name in (path.name + suffix for suffix in SIDECARS) if path.with_name(name).exists()]
+    if sidecars:
+        raise ValueError(f"файл базы {'пуст' if exists else 'не найден'}, но рядом есть {', '.join(sidecars)}. "
+                         "Новая база не создана, файлы не изменены. Сохраните их копии и проверьте, "
+                         "не осталось ли в них нужных данных")
+    if not exists:
+        path.touch(exist_ok=False)
+    elif not confirmed_empty:
+        raise EmptyDatabase(str(path))
+    return True
+
+
+def check_history(task: Task, events: list[Event]) -> None:
+    """Refuse a history that Store cannot have written.
+
+    Event ids are numbered across the whole database, so gaps inside one task are normal. Times are not compared
+    with each other, because the computer's clock may be set back.
+    """
+    previous = None
+    for event in events:
+        if previous is None:
+            follows = event.from_status is None and event.to_status is Status.CREATED
+        else:
+            follows = event.from_status is previous.to_status and event.to_status in TRANSITIONS[previous.to_status]
+        if not follows:
+            before = event.from_status.value if event.from_status else "нет"
+            raise damaged(task.id, event.id, f"недопустимый переход: {before} -> {event.to_status.value}")
+        previous = event
+    if previous is None:
+        raise damaged(task.id, None, "нет ни одного события")
+    if previous.to_status is not task.status:
+        raise damaged(task.id, previous.id,
+                      f"последнее событие {previous.to_status.value}, а задача {task.status.value}")
+    if (task.created_at, task.updated_at) != (events[0].at, previous.at):
+        raise damaged(task.id, previous.id, "время задачи расходится с историей")
+
+
+def damaged(task_id: object, event_id: object, problem: str) -> ValueError:
+    place = f"задача #{task_id}" + (f", событие #{event_id}" if event_id is not None else "")
+    return ValueError(f"история в базе ATM повреждена: {place}: {problem}")
+
+
 class Store:
-    def __init__(self, path: Path) -> None:
-        """Open the database, or create it if the file is missing or empty. Its folder must exist."""
-        fresh = not path.exists() or path.stat().st_size == 0
+    def __init__(self, path: Path, *, confirmed_empty: bool = False) -> None:
+        """Open the database, or create it if there is no file. Its folder must exist.
+
+        An existing empty file raises EmptyDatabase unless the user has confirmed a new database in it.
+        """
+        new = is_new(path, confirmed_empty)
         self._db = sqlite3.connect(path, isolation_level=None)
         try:
             self._db.row_factory = sqlite3.Row
             self._db.execute("PRAGMA foreign_keys = ON")
-            if fresh:
+            if new:
                 self._create()
-            self._check(path)
+            with self._transaction("DEFERRED"):
+                self._check(path)
         except BaseException:
             self._db.close()
             raise
@@ -74,9 +130,15 @@ class Store:
         problem = self._value("PRAGMA integrity_check(1)")
         if problem != "ok" or self._db.execute("PRAGMA foreign_key_check").fetchall():
             raise ValueError(f"база ATM повреждена: {problem}")
-        if self._value("""SELECT count(*) FROM tasks WHERE status IS NOT
-                          (SELECT to_status FROM events WHERE task_id = tasks.id ORDER BY id DESC LIMIT 1)"""):
-            raise ValueError("состояние задачи в базе ATM расходится с её историей")
+        # Writers take turns, a rollback frees its number and nothing is ever deleted, so ids run from 1 without gaps
+        count, first, last = self._db.execute("SELECT count(*), min(id), max(id) FROM events").fetchone()
+        if count and (first, last) != (1, count):
+            raise ValueError(f"история в базе ATM повреждена: событий {count}, а их номера идут от {first} до {last}")
+        histories: dict[int, list[Event]] = {}
+        for row in self._db.execute("SELECT * FROM events ORDER BY id"):
+            histories.setdefault(row["task_id"], []).append(self._event(row))
+        for row in self._db.execute("SELECT * FROM tasks ORDER BY id"):
+            check_history(self._task(row), histories.get(row["id"], []))
 
     def close(self) -> None:
         self._db.close()
@@ -85,8 +147,9 @@ class Store:
         return self._db.execute(sql).fetchone()[0]
 
     @contextmanager
-    def _transaction(self) -> Iterator[None]:
-        self._db.execute("BEGIN IMMEDIATE")
+    def _transaction(self, mode: str = "IMMEDIATE") -> Iterator[None]:
+        """IMMEDIATE for writing. DEFERRED for reading: every read inside sees the same state of the database."""
+        self._db.execute(f"BEGIN {mode}")
         try:
             yield
             self._db.execute("COMMIT")
@@ -94,6 +157,9 @@ class Store:
             if self._db.in_transaction:
                 self._db.execute("ROLLBACK")
             raise
+
+    # Each writing method reads its return value before COMMIT and reads nothing after it.
+    # So an exception from it means that nothing was saved, and a return means that everything was.
 
     def create_project(self, name: str) -> Project:
         name = " ".join(name.split())
@@ -103,7 +169,8 @@ class Store:
             if self._db.execute("SELECT 1 FROM projects WHERE name = ?", (name,)).fetchone():
                 raise ValueError(f"проект «{name}» уже есть")
             new = self._db.execute("INSERT INTO projects(name, created_at) VALUES(?, ?)", (name, now())).lastrowid
-        return Project(**self._db.execute("SELECT * FROM projects WHERE id = ?", (new,)).fetchone())
+            project = Project(**self._db.execute("SELECT * FROM projects WHERE id = ?", (new,)).fetchone())
+        return project
 
     def projects(self) -> list[Project]:
         return [Project(**row) for row in self._db.execute("SELECT * FROM projects ORDER BY id")]
@@ -119,7 +186,8 @@ class Store:
                 " VALUES(?, ?, ?, ?, ?, ?)",
                 (project_id, title, description.strip(), Status.CREATED.value, moment, moment)).lastrowid
             self._add_event(new, moment, None, Status.CREATED, "Задача создана")
-        return self.task(new)
+            task = self.task(new)
+        return task
 
     def change(self, task_id: int, to: Status, note: str, *, assignee: str | None = None, result: str | None = None,
                error: str | None = None) -> Task:
@@ -133,7 +201,8 @@ class Store:
                 "UPDATE tasks SET status = ?, assignee = coalesce(?, assignee), result = ?, error = ?, updated_at = ?"
                 " WHERE id = ?", (to.value, assignee, result, error, moment, task_id))
             self._add_event(task_id, moment, current, to, note)
-        return self.task(task_id)
+            task = self.task(task_id)
+        return task
 
     def _add_event(self, task_id: int, at: str, before: Status | None, after: Status, note: str) -> None:
         self._db.execute("INSERT INTO events(task_id, at, from_status, to_status, note) VALUES(?, ?, ?, ?, ?)",
@@ -150,9 +219,31 @@ class Store:
                 self._db.execute("SELECT * FROM tasks WHERE project_id = ? ORDER BY id", (project_id,))]
 
     def events(self, task_id: int) -> list[Event]:
-        return [Event(row["id"], row["task_id"], row["at"], Status(row["from_status"]) if row["from_status"] else None,
-                      Status(row["to_status"]), row["note"])
-                for row in self._db.execute("SELECT * FROM events WHERE task_id = ? ORDER BY id", (task_id,))]
+        return [self._event(row) for row in
+                self._db.execute("SELECT * FROM events WHERE task_id = ? ORDER BY id", (task_id,))]
+
+    def snapshot(self, project_id: int | None = None, task_id: int | None = None) -> Snapshot:
+        """Everything the window shows, read in one transaction so that its parts always agree."""
+        with self._transaction("DEFERRED"):
+            projects = self.projects()
+            project = next((each for each in projects if each.id == project_id), None)
+            tasks = self.tasks(project.id) if project else []
+            task = next((each for each in tasks if each.id == task_id), None)
+            events = self.events(task.id) if task else []
+        if task:
+            check_history(task, events)  # the file may have been changed since it was opened
+        return Snapshot(projects, project, tasks, task, events)
+
+    @staticmethod
+    def _event(row: sqlite3.Row) -> Event:
+        try:
+            if datetime.fromisoformat(row["at"]).utcoffset() != timedelta(0):
+                raise ValueError(f"время не в UTC: {row['at']}")
+            return Event(row["id"], row["task_id"], row["at"],
+                         None if row["from_status"] is None else Status(row["from_status"]), Status(row["to_status"]),
+                         row["note"])
+        except (ValueError, TypeError) as error:
+            raise damaged(row["task_id"], row["id"], str(error)) from error
 
     @staticmethod
     def _task(row: sqlite3.Row) -> Task:
