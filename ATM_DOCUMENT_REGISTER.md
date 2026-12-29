@@ -65,3 +65,11 @@ Stage 0A **закрыт и не разрешён**. Ничего из этого
 - Завершённые prompts не хранятся в корне как активные задания; Git-история сохраняет предыдущие редакции и удаления.
 - При изменении состава репозитория обновляются этот реестр и ссылки в действующих документах.
 - Ни один документ не отменяет прямые ограничения и разрешения владельца.
+
+
+## 7. Автономная платформа ATM — текущий цикл исправлений прототипа
+
+- [PROMPT_CLAUDE_AUTONOMOUS_PLATFORM_CYCLE2_T1_PLAN.md](development/PROMPT_CLAUDE_AUTONOMOUS_PLATFORM_CYCLE2_T1_PLAN.md) — T1 нового цикла, только анализ и технический план исправления R3-03a и R3-03b; не разрешает реализацию.
+- [AUTONOMOUS_PLATFORM_T3_REPORT.md](development/AUTONOMOUS_PLATFORM_T3_REPORT.md) — исторический отчёт реализации T3.
+- [CODEX_AUTONOMOUS_PLATFORM_R3_REVIEW.md](development/CODEX_AUTONOMOUS_PLATFORM_R3_REVIEW.md) — независимое ревью R3, статус CHANGES REQUIRED.
+- Оба Medium finding R3-03a/R3-03b владелец постановил исправить. Реализация и дальнейшее ревью не разрешены до отдельного решения после плана.
