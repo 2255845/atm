@@ -1,7 +1,10 @@
 """Drives the real window through its own buttons. Skipped without tkinter or a display."""
 import contextlib
 import io
+import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,12 +18,16 @@ except ImportError:
 
 from atm_app import gui
 from atm_app import store as storage
+from atm_app.presenter import DisplayError
 from atm_app.model import SIMULATED, Kind, State, Status
 from atm_app.service import Service
 from atm_app.simulator import ClaudeSimulator
 from atm_app.store import NOTICE, SCHEMA, SCHEMA_V1, SIDECARS, Store, create_database
 
-from .test_operations import Faulty
+from .test_contract import Step
+from .test_core import FileCase
+from .test_migration import old_image
+from .test_operations import Faulty, see
 
 LONG = ("Очень длинное название с пробелами " * 12 + "НеразрывноеСлово" * 25 + " 🙂👩‍💻 e\u0301 漢字 " + "конец")
 
@@ -303,7 +310,7 @@ class GuiTest(WindowCase):
         before = self.stored()
         with mock.patch.object(self.app.store, "_add_event", side_effect=sqlite3.OperationalError("disk full")):
             self.new_task()
-        self.assertEqual(self.feedback(), "ОШИБКА: не сохранено: OperationalError: disk full")
+        self.assertRegex(self.feedback(), r"^ОШИБКА: не сохранено \(операция \w{8}\): OperationalError: disk full$")
         self.assertEqual((self.app.task_title.get(), self.shown(self.app.description)), ("Задача", "Описание"))
         self.assertEqual(self.stored(), before)
         self.click(self.app.task_button)
@@ -322,8 +329,8 @@ class GuiTest(WindowCase):
 
         with mock.patch.object(self.app.store, "change", side_effect=broken):
             self.click(self.app.buttons[Status.RUNNING])
-        self.assertEqual(self.feedback(), "СОХРАНЕНО: запуск задачи #1. Итог не сохранён. "
-                                          "Причина: OperationalError: disk full")
+        self.assertRegex(self.feedback(), r"^СОХРАНЕНО: запуск задачи #1 \(операция \w{8}\)\. Итог не сохранён "
+                                          r"\(операция \w{8}\)\. Причина: OperationalError: disk full$")
         self.assertEqual(self.enabled(), {Status.INTERRUPTED})
 
     def test_report_about_a_saved_change_survives_a_later_read_error(self):
@@ -736,7 +743,8 @@ class LockTest(ActionCase):
         with mock.patch.object(self.app.store, "change", side_effect=broken), \
                 self.broken([(self.app.history, "insert")]):
             self.click(button)
-            self.assertRegex(self.feedback(), r"^СОХРАНЕНО: запуск задачи #\d+\. Итог не сохранён\..*disk full")
+            self.assertRegex(self.feedback(), r"^СОХРАНЕНО: запуск задачи #\d+ \(операция \w{8}\)\. "
+                                              r"Итог не сохранён \(операция \w{8}\)\..*disk full")
             self.try_everything(button, handler)
         self.click(self.app.refresh_button)
         self.assertEqual(self.enabled(), {Status.INTERRUPTED})
@@ -831,7 +839,7 @@ class UncertainTest(ActionCase):
             self.assertTrue(text.startswith("СОХРАНЕНО: "), text)
             self.assertNotRegex(text, "(?i)не сохран")
         else:
-            self.assertRegex(text, r"^СОХРАНЕНО: запуск задачи #\d+\. Итог не сохранён\.")
+            self.assertRegex(text, r"^СОХРАНЕНО: запуск задачи #\d+ \(операция \w{8}\)\. Итог не сохранён \(операция \w{8}\)\.")
             self.assertEqual(self.enabled(), {Status.INTERRUPTED})
 
     def test_uncertain_commit_is_answered_at_once(self):
@@ -869,7 +877,8 @@ class UncertainTest(ActionCase):
                     else:  # C2R1-01: the change was not sent, but nobody knows whether the intent is there
                         self.assertRegex(text, r"^НЕИЗВЕСТНО, записано ли намерение: .*Само изменение не начиналось")
                     if max(faults) == 3:
-                        self.assertRegex(text, r"^СОХРАНЕНО: запуск задачи #\d+\. НЕИЗВЕСТНО, сохранено ли: итог")
+                        self.assertRegex(text, r"^СОХРАНЕНО: запуск задачи #\d+ \(операция \w{8}\)\. НЕИЗВЕСТНО, "
+                                                "сохранено ли: итог")
                     self.try_everything(button, handler)
                     self.check_added(before, self.added(action, last))
                     self.click(self.app.refresh_button)
@@ -935,7 +944,7 @@ class UncertainTest(ActionCase):
         self.app = None
         store = Store(self.path)
         store.create_project("Известный")
-        store.acknowledge(list(store.recent))
+        see(store)
         names = [f"Проект №{number}" for number in range(count)]
         for each in names:
             store.create_project(each)
@@ -951,7 +960,7 @@ class UncertainTest(ActionCase):
     def check_results(self, names: list[str]) -> None:
         text = self.feedback()
         for each in names:
-            self.assertRegex(text, f"(?m)^СОХРАНЕНО: проект #\\d+ создан: {each}$")
+            self.assertRegex(text, f"(?m)^СОХРАНЕНО: проект #\\d+ создан: {each} \\(операция [0-9a-f]{{8}}\\)$")
         self.assertRegex(text, r"^Сообщений: 6\..*\nНЕ ЗАВЕРШЕНО: создание задачи «Открытая»")  # the open one is first
 
     def test_every_result_is_shown_before_it_is_acknowledged(self):
@@ -994,9 +1003,10 @@ class UncertainTest(ActionCase):
     def test_failure_during_the_start_loses_no_result(self):
         names = self.leave_results()
         for step in ("first", "second"):
-            for part in ("draw", "say", "enable"):
+            for part in ("draw", "show", "enable"):
                 with self.subTest(step, part=part):
-                    calls, real = [], getattr(gui.App, part)
+                    place = gui.Screen if part == "show" else gui.App
+                    calls, real = [], getattr(place, part)
 
                     def failing(app, *args):
                         calls.append(1)
@@ -1004,7 +1014,7 @@ class UncertainTest(ActionCase):
                             raise tk.TclError("no window")
                         return real(app, *args)
 
-                    with mock.patch.object(gui.App, part, failing):
+                    with mock.patch.object(place, part, failing):
                         self.start(mapped=True)
                         self.assertTrue(self.app.locked)
                     self.assertEqual(self.flags(), [("applied", 0)] * 5 + [("intent", 0)])
@@ -1020,12 +1030,184 @@ class UncertainTest(ActionCase):
         def cut(widget, text):
             put(widget, text[:40])
 
+        before = self.stored()
         with mock.patch.object(gui.App, "put", staticmethod(cut)):
             self.start()
-            self.assertFalse(self.app.locked)
-        self.assertEqual(self.flags(), [("applied", 0)] * 5)
-        self.start()
+            for _ in range(2):  # R2-03: whoever cannot read the results must not be able to go on
+                self.assertTrue(self.app.locked)
+                self.assert_empty_and_locked()
+                self.fill("project")
+                self.try_everything(self.app.project_button, self.app.create_project)
+                self.assertEqual((self.flags(), self.stored()), ([("applied", 0)] * 5, before))
+                self.click(self.app.refresh_button)
+        self.click(self.app.refresh_button)
+        self.assertFalse(self.app.locked)
         self.assertEqual(self.flags(), [("applied", 1)] * 5)
+        self.assertEqual(self.feedback().count("СОХРАНЕНО: проект"), 5)
+
+    def test_report_that_is_not_complete_locks_the_window(self):
+        """A4 and A5, R2-03: whatever is missing, nothing counts as shown, and nothing can be written."""
+        self.leave_results()
+        read, show = gui.Screen.read, gui.Screen.show
+        for name, part, broken in (
+                ("last line", "show", lambda screen, text, good: show(screen, text.rsplit("\n", 1)[0], good)),
+                ("one letter", "show", lambda screen, text, good: show(screen, text[:-1], good)),
+                ("raises", "show", self.inject), ("reading back", "read", self.inject),
+                ("empty", "read", lambda screen: "")):
+            with self.subTest(name), mock.patch.object(gui.Screen, part, broken):
+                self.start()
+                for _ in range(2):
+                    self.assertTrue(self.app.locked)
+                    self.assert_empty_and_locked()
+                    before = self.stored()
+                    self.app.create_project(), self.app.create_task()
+                    self.click(self.app.refresh_button)
+                    self.assertEqual((self.stored(), self.flags()), (before, [("applied", 0)] * 5 + [("intent", 0)]))
+                self.assertTrue(self.dialog.called or self.app.root.wm_title() != gui.TITLE)
+        self.click(self.app.refresh_button)
+        self.assertFalse(self.app.locked)
+        self.assertEqual(self.flags(), [("applied", 1)] * 5 + [("intent", 0)])
+        self.assertEqual(self.app.root.wm_title(), gui.TITLE)
+
+    def test_many_results_are_complete_and_can_be_reached_with_the_keyboard(self):
+        for count in (1, 200):
+            with self.subTest(count):
+                names = self.leave_results(count, intent=False)
+                self.start()
+                tokens = [row[0] for row in self.rows("SELECT token FROM operations ORDER BY id DESC")][:count]
+                text = self.feedback()
+                self.assertEqual([token for token in tokens if f"операция {token[:8]}" not in text], [])
+                self.assertEqual([name for name in names if name not in text], [])
+                self.assertEqual({flag for _, flag in self.flags()}, {1})
+                with contextlib.closing(sqlite3.connect(self.path)) as db:  # the next round starts from an empty file
+                    self.assertEqual(db.execute("SELECT count(*) FROM operations WHERE acknowledged = 0").fetchone(), (0,))
+                self.assertFalse(self.app.locked)
+                if count > 1:
+                    self.scroll_to_the_end()
+                self.app.close()
+                self.app = None
+                for each in self.path.parent.iterdir():
+                    each.unlink()
+                create_database(self.path)
+                self.start()
+
+    def scroll_to_the_end(self) -> None:
+        """With the keyboard, starting from the button next to the field."""
+        app, field = self.app, self.app.feedback
+        self.assertEqual(field.yview()[0], 0)
+        self.assertLess(field.yview()[1], 1)
+        app.root.focus_force()
+        app.root.update()
+        reached, widget = [], app.refresh_button
+        for _ in range(40):
+            widget = widget.tk_focusNext()
+            reached.append(widget)
+            if widget is field:
+                break
+        self.assertIn(field, reached)
+        field.focus_force()
+        app.root.update()
+        for _ in range(300):
+            field.event_generate("<Next>")
+        app.root.update()
+        self.assertEqual(field.yview()[1], 1)
+        self.assertEqual(field.cget("state"), "disabled")
+        field.event_generate("<Control-Home>")
+        app.root.update()
+        self.assertEqual(field.yview()[0], 0)
+
+    def test_equal_beginnings_of_tokens_are_told_apart(self):
+        self.app.close()
+        self.app = None
+        store = Store(self.path)
+        with mock.patch.object(storage.secrets, "token_hex", side_effect=["a" * 31 + "1", "a" * 31 + "2"]):
+            store.create_project("Один"), store.create_project("Два")
+        store.close()
+        self.start()
+        for token in ("a" * 31 + "1", "a" * 31 + "2"):
+            self.assertIn(f"(операция {token})", self.feedback())
+        self.assertEqual(self.rows("SELECT acknowledged FROM operations"), [(1,), (1,)])
+
+    def test_strange_characters_in_an_error_do_not_lock_for_ever(self):
+        button, handler, added = self.prepare("task")
+        self.fill("task")
+        before = self.counts()
+        text = "a\x00b\x07c\r\nd\u202ee\ud800f\u2028g\tй🙂"
+        with mock.patch.object(storage.Store, "_add_event", side_effect=ValueError(text)):
+            self.click(button)
+        self.assertFalse(self.app.locked, self.feedback())
+        self.assertRegex(self.feedback(), r"^ОШИБКА: не сохранено \(операция \w{8}\): a b c  d e f g й🙂$")
+        self.click(button)
+        self.check_added(before, added)
+
+    def test_refusal_takes_the_place_of_the_report(self):
+        """A6. The text on the screen is another one now, so the old receipt is worth nothing."""
+        self.leave_results()
+        with mock.patch.object(storage.Store, "_mark_seen", side_effect=sqlite3.OperationalError("busy")):
+            self.start()
+            self.assertFalse(self.app.locked)  # the report is complete, only the marking has failed
+        old = self.app.receipt
+        self.app.create_project()  # refused: there is an open operation
+        self.assertIn("ничего не сделано", self.feedback())
+        self.assertRaises(DisplayError, self.app.presenter.acknowledge, old)
+        self.assertEqual(self.flags(), [("applied", 0)] * 5 + [("intent", 0)])
+        self.click(self.app.refresh_button)
+        self.assertEqual(self.flags(), [("applied", 1)] * 5 + [("intent", 0)])
+
+    def test_hidden_window_that_appears_with_a_broken_field(self):
+        self.leave_results()
+        root = tk.Tk()
+        root.withdraw()
+        self.app = gui.App(root, Service(Store(self.path)), self.path)
+        root.update()
+        self.assertFalse(self.app.locked)
+        put = gui.App.put
+        with mock.patch.object(gui.App, "put", staticmethod(lambda widget, text: put(widget, text[:40]))):
+            root.deiconify()
+            root.update()
+            self.assertTrue(self.app.locked)
+            self.assertEqual(self.flags(), [("applied", 0)] * 5 + [("intent", 0)])
+        self.click(self.app.refresh_button)
+        self.assertFalse(self.app.locked)
+        self.assertEqual(self.flags(), [("applied", 1)] * 5 + [("intent", 0)])
+
+    def test_change_that_cannot_be_undone_is_not_called_unsaved(self):
+        """R2-01. A statement was issued and ROLLBACK fails, so only a restart can give the answer."""
+        for action, number in (("project", 2), ("task", 3), ("assign", 2), ("run", 3), ("run", 7), ("interrupt", 4)):
+            with self.subTest(action, statement=number):
+                button, handler, _ = self.prepare(action)
+                self.fill(action)
+                before, fields, real = self.counts(), self.fields(), self.app.store._db
+                self.app.store._db = Step(real, number, "after", True)
+                self.click(button)
+                for _ in range(2):
+                    self.assertTrue(self.app.locked)
+                    text = self.feedback()
+                    self.assertRegex(text, r"НЕ ПОДТВЕРЖДЕНО: изменение начато, но его отмену проверить не удалось: .*"
+                                           r"\(операция \w{8}\)\. .*Закройте ATM и запустите его снова")
+                    self.assertNotRegex(text, "(?i)не сохранен|НЕИЗВЕСТНО")
+                    self.assertEqual("СОХРАНЕНО: запуск" in text, number == 7)
+                    self.assertTrue(self.app.report.saved)
+                    self.try_everything(button, handler)
+                    self.click(self.app.refresh_button)
+                self.assertEqual(self.fields(), fields)
+                self.dialog.side_effect = self.inject
+                with self.broken([(self.app.feedback, "insert"), (self.app.root, "title")]):
+                    self.click(self.app.refresh_button)
+                self.dialog.side_effect = None
+                (notice,) = self.notices()
+                self.assertRegex(notice.read_text(encoding="utf-8"), "(?m)^НЕ ПОДТВЕРЖДЕНО: изменение начато")
+                notice.unlink()
+                self.app.close()
+                self.app = None
+                journal = self.path.with_name(self.path.name + "-journal")
+                self.assertFalse(journal.exists())  # closing the connection has undone it
+                self.start()
+                self.assertIn("НЕ ЗАВЕРШЕНО", self.feedback())
+                self.click(self.app.settle_button)
+                self.assertFalse(self.app.locked)
+                self.assertRegex(self.feedback(), "[Нн]е сохран[её]н")
+                self.check_added(before, (0, 0, int(number == 7)))
 
     def test_text_changed_while_the_answer_is_missing_is_kept(self):
         button, _, _ = self.prepare("task")
@@ -1140,17 +1322,17 @@ class UncertainTest(ActionCase):
     def test_result_that_could_not_be_acknowledged_is_told_again(self):
         button, _, _ = self.prepare("task")
         self.fill("task")
-        real = self.app.store.acknowledge
+        real = self.app.store._mark_seen
 
-        def lost(tokens) -> None:
+        def lost(shown) -> None:
             self.app.store._db = Faulty(db, {1: "lost"})
             try:
-                real(tokens)
+                real(shown)
             finally:
                 self.app.store._db = db
 
         db = self.app.store._db
-        with mock.patch.object(self.app.store, "acknowledge", side_effect=lost):
+        with mock.patch.object(self.app.store, "_mark_seen", side_effect=lost):
             self.click(button)
         self.assertFalse(self.app.locked)
         after = self.stored()
@@ -1174,7 +1356,7 @@ class UncertainTest(ActionCase):
         other = Store(self.path)
         self.addCleanup(other.close)
         other.create_task(self.app.wanted[0], "Новая", "Описание")
-        other.acknowledge(list(other.recent))
+        see(other)
         before = self.counts()
         self.click(button)
         self.assertIn("ОШИБКА: не сохранено: такая же задача", self.feedback())
@@ -1317,12 +1499,14 @@ class MainTest(unittest.TestCase):
                 asked, told, failed, windows = self.run_main(path, True)
             self.assertEqual((asked.call_count, told.call_count, failed.call_count, windows), (1, 0, 1, 0))
             self.assertEqual({each.name: each.read_bytes() for each in path.parent.iterdir()}, {"atm.db": image})
-            unknown = storage.UnknownMigration(path.with_name("copy.db"), "disk I/O error")
-            with mock.patch.object(gui, "migrate_database", side_effect=unknown):
+            unknown = storage.Migration(storage.Outcome.UNKNOWN, path.with_name("copy.db"), True, storage.Copy.EQUAL,
+                                        ("disk I/O error",))
+            with mock.patch.object(gui, "migrate_database", return_value=unknown):
                 asked, told, failed, windows = self.run_main(path, True)
             self.assertEqual((asked.call_count, told.call_count, failed.call_count, windows), (1, 1, 0, 0))
             text = told.call_args.args[1]
-            for part in ("НЕИЗВЕСТНО, обновлена ли база", "Не восстанавливайте копию, не заменяйте базу и не повторяйте",
+            for part in ("НЕИЗВЕСТНО, правильно ли завершилось обновление", "disk I/O error", "Не восстанавливайте копию",
+                         "Проверена до обновления. Сейчас: совпадает",
                          str(path.with_name("copy.db"))):
                 self.assertIn(part, text)
             asked, told, failed, windows = self.run_main(path, True)
@@ -1331,6 +1515,80 @@ class MainTest(unittest.TestCase):
             self.assertIn(str(backup), told.call_args.args[1])
             self.assertEqual(backup.read_bytes(), image)
             self.assertEqual(self.run_main(path)[0].call_count, 0)
+
+    def outcome(self, **changes) -> storage.Migration:
+        return storage.Migration(**{"outcome": storage.Outcome.SUCCESS, "backup": Path("copy.db").resolve(), "verified": True,
+                                    "copy": storage.Copy.EQUAL, "counts": (1, 2, 3), **changes})
+
+    def test_every_result_of_a_migration_names_the_copy(self):
+        """R2-06: path, whether it was checked before, and what it is now. The next start is not promised too much."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / "atm.db"
+            create_database(path)
+            for outcome in storage.Outcome:
+                for copy in storage.Copy:
+                    for verified in (True, False):
+                        with self.subTest(outcome, copy=copy, verified=verified):
+                            done = self.outcome(outcome=outcome, copy=copy, verified=verified, problems=("сбой",))
+                            text = gui.migration_text(path, done)
+                            for part in (str(done.backup), f"Сейчас: {copy.value}", "сбой",
+                                         "Проверена до обновления." if verified else "Проверку НЕ прошла."):
+                                self.assertIn(part, text)
+                            self.assertEqual("База обновлена" in text, outcome is storage.Outcome.SUCCESS)
+                            self.assertEqual("НЕ ОБНОВЛЕНА" in text, outcome is storage.Outcome.FAILED)
+                            self.assertEqual("Не восстанавливайте" in text, outcome is storage.Outcome.UNKNOWN)
+
+    def test_errors_after_a_migration_keep_the_path(self):
+        done = self.outcome()
+        for version in (1, 2):
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder).resolve() / "atm.db"
+                path.write_bytes(old_bytes(version))
+                path.with_name("atm-v1-backup-20260101-000000-00000000.db").write_bytes(b"older")
+                with mock.patch.object(gui, "migrate_database", return_value=done), \
+                        contextlib.redirect_stderr(io.StringIO()) as errors:
+                    asked, told, failed, windows = self.run_main(path, True)  # it is still the old version
+                self.assertEqual((told.call_count, failed.call_count, windows), (1, 1, 0))
+                self.assertIn(str(done.backup), failed.call_args.args[1])
+                self.assertIn(str(done.backup), errors.getvalue())
+                self.assertIn("atm-v1-backup-20260101-000000-00000000.db", asked.call_args.args[1])
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(gui.AfterMigration, "copy.db"), \
+                        mock.patch.object(gui.messagebox, "showinfo", side_effect=tk.TclError("no window")):
+                    gui.finish_migration(None, path, done)
+
+    def test_success_with_a_problem_ends_the_program(self):
+        for version in (1, 2):
+            with self.subTest(version), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder).resolve() / "atm.db"
+                path.write_bytes(old_bytes(version))
+                real = gui.migrate_database
+
+                def with_problem(where):
+                    return storage.replace(real(where), problems=("закрыть не удалось",))
+
+                with mock.patch.object(gui, "migrate_database", with_problem):
+                    asked, told, failed, windows = self.run_main(path, True)
+                self.assertEqual((asked.call_count, told.call_count, failed.call_count, windows), (1, 1, 0, 0))
+                self.assertIn("База обновлена", told.call_args.args[1])
+                self.assertIn("закрыть не удалось", told.call_args.args[1])
+                self.assertIn("Запустите его снова", told.call_args.args[1])
+                asked, told, failed, windows = self.run_main(path)
+                self.assertEqual((asked.call_count, told.call_count, failed.call_count, windows), (0, 0, 0, 1))
+
+    def test_version_2_without_a_baseline_is_refused_without_a_question(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / "atm.db"
+            db = sqlite3.connect(path)
+            for sql in (f"PRAGMA application_id = {storage.APPLICATION_ID}", "PRAGMA user_version = 2",
+                        *(sql for sql in storage.SCHEMA_V2 if "baseline" not in sql)):
+                db.execute(sql)
+            db.commit()
+            db.close()
+            image = path.read_bytes()
+            asked, told, failed, windows = self.run_main(path, True)
+            self.assertEqual((asked.call_count, told.call_count, failed.call_count, windows), (0, 0, 1, 0))
+            self.assertIn("Это состояние ДО обновления", failed.call_args.args[1])
+            self.assertEqual({each.name: each.read_bytes() for each in path.parent.iterdir()}, {"atm.db": image})
 
     def test_refused_database_is_reported(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1344,6 +1602,84 @@ class MainTest(unittest.TestCase):
                 except tk.TclError as error:
                     self.skipTest(f"no display: {error}")
             shown.assert_called_once()
+
+
+class OldWindowTest(unittest.TestCase):
+    """B12. The unchanged window of cycle 2, T2, in its own process, open across the migration."""
+
+    CODE = r'''
+import json, sys, tkinter as tk
+from pathlib import Path
+from tkinter import messagebox
+from atm_app import gui, store as storage
+from atm_app.service import Service
+storage.SIDECAR_WAIT = 0
+messagebox.showerror = lambda *args, **options: None
+path = Path(sys.argv[1])
+root = tk.Tk()
+app = gui.App(root, Service(storage.Store(path)), path)
+root.update()
+print(json.dumps(gui.__file__), flush=True)
+for line in sys.stdin:
+    app.task_title.set(line.strip())
+    if app.projects.get_children() and not app.locked: app.projects.selection_set(app.projects.get_children()[0])
+    root.update()
+    app.task_button.state(["!disabled"])
+    app.task_button.invoke()
+    root.update()
+    first = app.feedback.get("1.0", "end-1c")
+    app.refresh_button.invoke()
+    root.update()
+    print(json.dumps([first, app.feedback.get("1.0", "end-1c")]), flush=True)
+'''
+
+    def test_old_window_shows_an_error_and_writes_nothing(self):
+        try:
+            tk.Tk().destroy()
+        except tk.TclError as error:
+            self.skipTest(f"no display: {error}")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / "atm.db"
+            path.write_bytes(old_bytes(2))
+            legacy = Path(__file__).resolve().parent / "legacy" / "c2t2"
+            with open(Path(folder) / "errors.txt", "w+", encoding="utf-8") as errors:
+                child = subprocess.Popen([sys.executable, "-B", "-X", "utf8", "-c", self.CODE, str(path)], cwd=legacy,
+                                         text=True, encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=errors)
+                try:
+                    self.assertEqual(Path(json.loads(child.stdout.readline())).resolve(), legacy / "atm_app" / "gui.py")
+
+                    def press(title: str) -> list[str]:
+                        child.stdin.write(title + "\n")
+                        child.stdin.flush()
+                        return json.loads(child.stdout.readline())
+
+                    self.assertIn("СОХРАНЕНО: задача", press("До обновления")[0])
+                    with mock.patch.object(storage, "SIDECAR_WAIT", 5):
+                        self.assertIs(storage.migrate_database(path).outcome, storage.Outcome.SUCCESS)
+                    before = path.read_bytes()
+                    for _ in range(2):
+                        for text in press("После обновления"):
+                            self.assertIn("ОШИБКА", text)
+                            self.assertNotIn("СОХРАНЕНО", text)
+                        self.assertEqual(path.read_bytes(), before)
+                    store = Store(path)
+                    self.assertEqual([each.title for each in store.tasks(1)][-1], "До обновления")
+                    store.close()
+                finally:
+                    child.stdin.close()
+                    child.wait(timeout=60)
+                    child.stdout.close()
+
+
+def old_bytes(version: int) -> bytes:
+    """A database of an earlier version with records in it."""
+    case = FileCase()
+    case.setUp()
+    try:
+        return old_image(case, version)
+    finally:
+        case.doCleanups()
 
 
 if __name__ == "__main__":

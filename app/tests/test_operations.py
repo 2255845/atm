@@ -11,15 +11,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import weakref
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
 from atm_app import store as storage
-from atm_app.model import SIMULATED, Kind, State, Status
+from atm_app.model import SIMULATED, Kind, Phase, State, Status
+from atm_app.presenter import Line, Report
 from atm_app.service import Service
-from atm_app.store import (NOTICE, SCHEMA, SCHEMA_V1, DamagedDatabase, NeedsMigration, NeedsRecovery, OpenOperation,
-                           Store, UnknownMigration, clean, create_database, create_new, migrate_database,
+from atm_app.store import (NOTICE, SCHEMA, SCHEMA_V1, Copy, DamagedDatabase, NeedsMigration, NeedsRecovery,
+                           OpenOperation, Outcome, Store, clean, create_database, create_new, migrate_database,
                            recover_database, write_notice)
 
 from .test_core import APP, Fake, FileCase
@@ -50,6 +52,39 @@ class Faulty:
             raise sqlite3.OperationalError("disk I/O error")
 
 
+class Display:
+    """A surface that shows what it is given, for a store without a window."""
+
+    def __init__(self) -> None:
+        self.text, self.seen = "", True
+
+    def show(self, text: str, good: bool) -> None:
+        self.text = text
+
+    def read(self) -> str:
+        return self.text
+
+    def visible(self) -> bool:
+        return self.seen
+
+
+PRESENTERS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # a store gives out only one
+
+
+def presenter(store: Store):
+    if store not in PRESENTERS:
+        PRESENTERS[store] = store.presenter(Display())
+    return PRESENTERS[store]
+
+
+def see(store: Store, *tokens: str) -> None:
+    """Show these operations, or all that the store knows, and mark them as seen, as the window does."""
+    known = store.recent | {each.token: each for each in store.snapshot().operations}
+    lines = [Line(f"операция {token}", (known[token],)) for token in tokens or store.recent]
+    shown = presenter(store)
+    shown.acknowledge(shown.show(Report(tuple(lines))))
+
+
 class OperationCase(FileCase):
     # action: number of COMMITs, and the statuses that the change adds to the history
     ACTIONS = {"project": 2, "task": 2, "assign": 2, "run": 3, "failed run": 3, "stopped run": 3, "interrupt": 2}
@@ -65,7 +100,8 @@ class OperationCase(FileCase):
             self.service.assign(task)
         if action == "interrupt":
             self.leave_running(task)
-        self.store.acknowledge(list(self.store.recent))
+        if self.store.recent:
+            see(self.store)
         return task
 
     @staticmethod
@@ -109,8 +145,10 @@ class OperationCase(FileCase):
         code = ("import os, sqlite3, sys\nfrom pathlib import Path\nfrom atm_app.store import *\n"
                 "from atm_app import store as storage\nfrom tests.test_operations import Faulty, OperationCase\n"
                 "storage.SIDECAR_WAIT = 0\n" + code)
-        return subprocess.Popen([sys.executable, "-B", "-c", code, *map(str, args)], cwd=APP, text=True,
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+        # The child writes Russian text, and what it uses by default depends on the version of Python and on Windows
+        return subprocess.Popen([sys.executable, "-B", "-X", "utf8", "-c", code, *map(str, args)], cwd=APP, text=True,
+                                encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, **options)
 
     def restart(self) -> None:
         """Start ATM again. If the crash has left a journal, go on with the recovered copy, as the user would."""
@@ -163,7 +201,8 @@ class BoundaryOfCommitTest(OperationCase):
             waiting = [each for each in self.store.recent.values() if not each.settled]
             self.assertTrue(waiting)
             self.assertTrue(any(each.state is None for each in waiting))
-            self.assertEqual(waiting[0].sent, number > 1)  # the first transaction does not send the change
+            # The first transaction does not send the change
+            self.assertIs(waiting[0].phase, Phase.COMMITTING if number > 1 else Phase.REQUESTED)
             after = self.counts()
             for other in self.ACTIONS:
                 with self.assertRaises(Exception):
@@ -489,13 +528,13 @@ class RestartTest(OperationCase):
             real = self.store._db
             self.store._db = Faulty(real, {1: "lost"})
             with self.assertRaises(sqlite3.OperationalError):
-                self.store.acknowledge([each.token for each in shown])
+                self.store._mark_seen(tuple(shown))
             self.store._db = real
             self.store.close()
         self.open()
         counts = self.counts()
-        self.store.acknowledge([each.token for each in shown])
-        self.store.acknowledge([each.token for each in shown])
+        for _ in range(2):
+            self.store._mark_seen(tuple(shown))
         self.assertEqual((self.store.snapshot().operations, self.counts()), ([], counts))
 
     def test_open_operation_next_to_finished_ones(self):
@@ -506,9 +545,9 @@ class RestartTest(OperationCase):
         shown = self.store.snapshot().operations
         self.assertEqual([each.state for each in shown], [State.APPLIED, State.INTENT])
         with self.assertRaises(OpenOperation):
-            self.store.acknowledge([each.token for each in shown])
+            self.store._mark_seen(tuple(shown))
         self.assertEqual(len(self.store.snapshot().operations), 2)  # one open operation refuses them all
-        self.store.acknowledge([shown[0].token])
+        see(self.store, *(each.token for each in shown))  # a report may show it, but only the final one is marked
         self.assertEqual([each.token for each in self.store.snapshot().operations], [operation.token])
         self.store.adopt(shown[1])
         self.store.settle()
@@ -533,9 +572,10 @@ class RestartTest(OperationCase):
 
     def crash_inside(self) -> None:
         code = ("db = sqlite3.connect(sys.argv[1], isolation_level=None)\ndb.execute('PRAGMA cache_size = 2')\n"
-                "db.execute('BEGIN IMMEDIATE')\ndb.execute('PRAGMA user_version = 2')\n"
+                "db.execute('BEGIN IMMEDIATE')\ndb.execute('PRAGMA user_version = 3')\n"
                 "token = db.execute('SELECT token FROM operations ORDER BY id DESC').fetchone()[0]\n"
                 "db.create_function('atm_writer', -1, lambda *row: token)\n"
+                "db.create_function('atm_row', -1, lambda *row: 1)\n"
                 "for i in range(400): db.execute('INSERT INTO tasks(project_id, title, description, status, created_at,"
                 " updated_at) VALUES(1, ?, ?, ?, ?, ?)', (f'{i}', 'y' * 900, 'created', 'x', 'x'))\nos._exit(7)")
         child = self.child(code, self.path)
@@ -562,7 +602,7 @@ class ConstraintTest(OperationCase):
         self.store._intend(Kind.TASK, "открыта", lambda: None, 1)
         insert = "INSERT INTO operations(token, kind, subject, state, project_id, task_id) VALUES"
         token = "f" * 32
-        others = [sql for sql in SCHEMA if "_authorized" in sql]  # these rules hold even without them
+        others = [sql for sql in SCHEMA if "_authorized" in sql or "atm_row" in sql]  # these rules hold even without them
         self.raw(*(f"DROP TRIGGER {sql.split()[2]}" for sql in others))
         for sql in (f"{insert}('{token}', 'task', 'x', 'intent', 1, NULL)",  # a second open one
                     f"INSERT OR REPLACE{insert[6:]}('{token}', 'task', 'x', 'intent', 1, NULL)",
@@ -602,7 +642,7 @@ class ConstraintTest(OperationCase):
                     "UPDATE tasks SET status = 'assigned', assignee = 'x'",
                     f"INSERT INTO events(task_id, at, from_status, to_status, note) VALUES(1, '{TIME}', 'created',"
                     " 'assigned', '')"):
-            with self.subTest(sql), self.assertRaisesRegex(sqlite3.OperationalError, "atm_writer"):
+            with self.subTest(sql), self.assertRaisesRegex(sqlite3.OperationalError, "atm_(writer|row)"):
                 self.raw(sql)
 
     def test_contradictory_operations_stop_everything(self):
@@ -699,7 +739,8 @@ class MigrationTest(FileCase):
         image = self.old()
         content = self.content(self.path)
         done = migrate_database(self.path)
-        self.assertEqual((done.projects, done.tasks, done.events), tuple(map(len, content)))
+        self.assertEqual((done.outcome, done.verified, done.copy, done.problems), (Outcome.SUCCESS, True, Copy.EQUAL, ()))
+        self.assertEqual(done.counts, tuple(map(len, content)))
         self.assertEqual(self.backups(), [done.backup])
         self.assertEqual(set(self.files()), {"atm.db", done.backup.name})
         self.assertEqual(done.backup.read_bytes(), image)
@@ -708,12 +749,21 @@ class MigrationTest(FileCase):
         running = next(row[0] for row in content[1] if row[5] == "running")
         self.assertIs(self.service.mark_interrupted(running).status, Status.INTERRUPTED)
         self.reopen()
-        with self.assertRaisesRegex(ValueError, "не версии 1"):
+        with self.assertRaisesRegex(ValueError, "уже новой версии"):
             migrate_database(self.path)
 
     def refused(self, reason: str, image: bytes, copies: int) -> None:
-        with self.assertRaisesRegex(ValueError, reason):
-            migrate_database(self.path)
+        """Nothing is changed. Without a new copy that is an error, and with one a result that names it."""
+        before = self.backups()
+        if copies == len(before):
+            with self.assertRaisesRegex(ValueError, reason):
+                migrate_database(self.path)
+        else:
+            done = migrate_database(self.path)
+            self.assertEqual((done.outcome, done.verified, done.counts), (Outcome.FAILED, False, ()))
+            self.assertRegex("; ".join(done.problems), reason)
+            self.assertEqual([done.backup], [each for each in self.backups() if each not in before])
+            self.assertIs(done.copy, Copy.EQUAL if done.backup.read_bytes() == image else Copy.DIFFERENT)
         self.assertEqual(self.path.read_bytes(), image)
         self.assertEqual(len(self.backups()), copies)
         with self.assertRaises(NeedsMigration):
@@ -749,48 +799,53 @@ class MigrationTest(FileCase):
             self.refused("только что создала", image, 1)
             self.assertEqual(taken.read_bytes(), b"theirs")
 
+    def after_the_copy(self, action):
+        """Do something when the copy is complete and verified, before anything is changed."""
+        back_up = storage.Attempt.back_up
+
+        def then(attempt, version):
+            back_up(attempt, version)
+            action()
+
+        return mock.patch.object(storage.Attempt, "back_up", then)
+
     def test_change_during_the_copying_is_noticed(self):
         image = self.old()
-        back_up = storage.back_up
 
-        def interfere(path, data):
-            backup = back_up(path, data)
-            with open(path, "r+b") as file:  # a program that ignores locks
+        def interfere():
+            with open(self.path, "r+b") as file:  # a program that ignores locks
                 file.seek(40)
                 file.write(b"\0\0\0\x09")
-            return backup
 
-        with mock.patch.object(storage, "back_up", interfere), self.assertRaisesRegex(ValueError, "изменилась во время"):
-            migrate_database(self.path)
+        def check(name: str) -> None:
+            done = migrate_database(self.path)
+            self.assertEqual((done.outcome, done.verified, done.copy, done.counts), (Outcome.UNKNOWN, True, Copy.EQUAL, ()))
+            self.assertRegex("; ".join(done.problems), "изменилась во время.*ATM базу не изменил")
+            self.assertEqual(done.backup.read_bytes(), image)
+
+        with self.after_the_copy(interfere):
+            check("content")
         self.assertEqual(storage.number(self.path.read_bytes(), 60), 1)
         self.path.write_bytes(image)
         for suffix in storage.SIDECARS:
-            def appear(path, data):
-                backup = back_up(path, data)
-                self.beside(suffix).write_bytes(b"theirs")
-                return backup
-
-            with self.subTest(suffix), mock.patch.object(storage, "back_up", appear):
-                with self.assertRaisesRegex(ValueError, "изменилась во время"):
-                    migrate_database(self.path)
+            with self.subTest(suffix), self.after_the_copy(lambda: self.beside(suffix).write_bytes(b"theirs")):
+                check(suffix)
                 self.assertEqual((self.path.read_bytes(), self.beside(suffix).read_bytes()), (image, b"theirs"))
                 self.beside(suffix).unlink()
 
     def test_other_windows_cannot_write_during_the_migration(self):
         self.old()
-        back_up, answers = storage.back_up, []
+        answers = []
         code = ("import sqlite3, sys\n"
                 "try: sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None).execute('BEGIN IMMEDIATE')\n"
                 "except sqlite3.OperationalError as error: print(error)")
 
-        def ask(path, data):
-            backup = back_up(path, data)
-            answers.append(subprocess.run([sys.executable, "-B", "-c", code, str(path)], capture_output=True, text=True,
-                                          timeout=60).stdout.strip())
-            return backup
+        def ask():
+            answers.append(subprocess.run([sys.executable, "-B", "-c", code, str(self.path)], capture_output=True,
+                                          text=True, timeout=60).stdout.strip())
 
-        with mock.patch.object(storage, "back_up", ask):
-            migrate_database(self.path)
+        with self.after_the_copy(ask):
+            self.assertIs(migrate_database(self.path).outcome, Outcome.SUCCESS)
         self.assertEqual(answers, ["database is locked"])
 
     def test_files_next_to_the_database_come_first(self):
@@ -824,9 +879,15 @@ class MigrationTest(FileCase):
     def test_error_of_commit_is_resolved_from_the_file(self):
         image = self.old()
         with self.broken_commit("lost"):
-            self.refused("осталась версии 1.*atm-v1-backup", image, 1)
+            done = migrate_database(self.path)
+        self.assertEqual((done.outcome, done.verified, done.copy, done.problems),
+                         (Outcome.FAILED, True, Copy.EQUAL, ("OperationalError: disk I/O error",)))
+        self.assertEqual((self.path.read_bytes(), done.backup.read_bytes()), (image, image))
+        with self.assertRaises(NeedsMigration):
+            Store(self.path)
         with self.broken_commit("saved"):
             done = migrate_database(self.path)
+        self.assertEqual((done.outcome, done.problems), (Outcome.SUCCESS, ("OperationalError: disk I/O error",)))
         self.assertEqual(done.backup.read_bytes(), image)
         self.open()
         self.assertEqual(self.content(self.path), self.content(done.backup))
@@ -834,10 +895,10 @@ class MigrationTest(FileCase):
     def test_error_of_commit_that_cannot_be_resolved_names_the_copy(self):
         image = self.old()
         with self.broken_commit("saved"), mock.patch.object(storage, "sidecars", side_effect=lambda path: (
-                ["atm.db-journal"] if path == self.path and storage.number(path.read_bytes(), 60) == 2 else [])), \
-                self.assertRaisesRegex(UnknownMigration, "неизвестно, завершился ли.*atm-v1-backup") as caught:
-            migrate_database(self.path)
-        self.assertEqual(caught.exception.backup.read_bytes(), image)
+                ["atm.db-journal"] if path == self.path and storage.number(path.read_bytes(), 60) == 3 else [])):
+            done = migrate_database(self.path)
+        self.assertEqual((done.outcome, done.copy, done.counts), (Outcome.UNKNOWN, Copy.EQUAL, ()))
+        self.assertEqual(done.backup.read_bytes(), image)
         self.open()  # it had in fact worked
 
     def test_process_that_dies_at_the_commit(self):
@@ -903,7 +964,7 @@ class NoticeTest(FileCase):
             path.chmod(0o400)
             self.addCleanup(lambda: path.exists() and path.chmod(0o600))
 
-        return {
+        kinds = {
             "text": lambda path: path.write_bytes(b"theirs\n"), "empty": lambda path: path.touch(),
             "database": lambda path: path.write_bytes(other.read_bytes()), "read-only": readonly,
             "hard link": lambda path: os.link(other, path), "folder": lambda path: path.mkdir(),
@@ -914,6 +975,9 @@ class NoticeTest(FileCase):
             **({"junction": junction, "junction to nothing": lambda path: junction(path, True)}
                if sys.platform == "win32" else {"pipe": os.mkfifo}),
         }
+        if sys.platform == "win32":  # each of these needs a right, so each has a test of its own: WindowsLinkTest
+            kinds = {name: make for name, make in kinds.items() if not name.startswith("link")}
+        return kinds
 
     def remove(self, path: Path) -> None:
         if sys.platform == "win32" and not path.is_symlink() and path.exists():
@@ -927,12 +991,7 @@ class NoticeTest(FileCase):
         path = self.place / self.NAME
         for name, make in self.objects().items():
             with self.subTest(name):
-                try:
-                    make(path)
-                except OSError as error:
-                    if name.startswith("link") and getattr(error, "winerror", 0) == 1314:
-                        self.skipTest(f"NOT RUN: {name}: {error}")
-                    raise
+                make(path)
                 before = self.everything()
                 with self.assertRaises((FileExistsError, PermissionError)):
                     create_new(self.place, self.NAME, self.expected)
@@ -1058,6 +1117,73 @@ class NoticeTest(FileCase):
         for name in (f"{NOTICE}x.db", f"{NOTICE.upper()}x.db", self.NAME):
             with self.subTest(name), self.no_sqlite(), self.assertRaisesRegex(ValueError, "заняты под уведомления"):
                 create_database(self.folder / name)
+
+
+@unittest.skipUnless(sys.platform == "win32", "NOT RUN: Windows links. Links on Linux are in NoticeTest")
+class WindowsLinkTest(unittest.TestCase):
+    """C2R1-05. Each kind of link has its own result. A skipped one was NOT RUN: it proves nothing.
+
+    Making the link is the only step that needs a right. If Windows refuses it, nothing is done to get around that.
+    """
+    NAME = f"{NOTICE}{'0' * 32}.txt"
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+        self.outside, self.place = self.folder / "outside", self.folder / "place"
+        self.outside.mkdir()
+        self.place.mkdir()
+        self.database = self.place / "atm.db"
+        create_database(self.database)
+        store = Store(self.database)
+        store.create_project("Свой")
+        store.close()
+
+    def files(self) -> dict[str, bytes]:
+        return {str(each.relative_to(self.folder)): each.read_bytes() for each in self.folder.rglob("*")
+                if not each.is_symlink() and each.is_file() and not each.name.startswith(NOTICE)}
+
+    def check(self, target: Path, folder: bool = False) -> None:
+        link = self.place / self.NAME
+        try:
+            os.symlink(target, link, target_is_directory=folder)
+        except OSError as error:
+            if getattr(error, "winerror", 0) == 1314:
+                self.skipTest(f"NOT RUN: {error}")
+            raise
+        self.addCleanup(link.rmdir if folder else link.unlink)
+        before, listed = self.files(), sorted(self.outside.iterdir())
+        store = Store(self.database)
+        self.addCleanup(store.close)
+        with mock.patch.object(storage.secrets, "token_hex", return_value="0" * 32), \
+                self.assertRaises((FileExistsError, PermissionError)):
+            store.notice("текст")
+        with mock.patch.object(storage.secrets, "token_hex", side_effect=["0" * 32, "1" * 32]):
+            path = store.notice("текст")
+        self.assertEqual((path.name, path.read_text(encoding="utf-8")), (f"{NOTICE}{'1' * 32}.txt", "текст"))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual((self.files(), sorted(self.outside.iterdir())), (before, listed))
+        self.assertEqual(len(store.snapshot().projects), 1)
+
+    def test_link_to_an_ordinary_file(self):
+        (self.outside / "text.txt").write_bytes(b"old\r\n")
+        self.check(self.outside / "text.txt")
+
+    def test_link_to_a_valid_database(self):
+        create_database(self.outside / "other.db")
+        self.check(self.outside / "other.db")
+        other = Store(self.outside / "other.db")
+        self.addCleanup(other.close)
+        self.assertEqual(other.snapshot().projects, [])
+
+    def test_link_to_a_folder(self):
+        (self.outside / "text.txt").write_bytes(b"old\r\n")
+        self.check(self.outside, True)
+
+    def test_link_to_a_missing_target(self):
+        self.check(self.outside / "missing.txt")
+        self.assertFalse((self.outside / "missing.txt").exists())
 
 
 if __name__ == "__main__":

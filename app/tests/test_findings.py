@@ -3,21 +3,26 @@
 C2R1-03 and the window's part of 01 and 07 are in test_gui.py, C2R1-05 is NoticeTest in test_operations.py and C2R1-06
 is test_legacy.py.
 """
+import ast
+import contextlib
+import copy
 import io
 import os
 import sqlite3
 import sys
+import traceback
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from atm_app import store as storage
-from atm_app.model import SIMULATED, Kind, State, Status
-from atm_app.store import (DamagedDatabase, NeedsMigration, NeedsRecovery, OpenOperation, Store, UnknownMigration,
-                           check_operations, create_new, migrate_database, recover_database, write_notice)
+from atm_app.model import SIMULATED, Kind, Phase, State, Status
+from atm_app.presenter import DisplayError, Line, Receipt, Report
+from atm_app.store import (Copy, DamagedDatabase, Migration, NeedsMigration, NeedsRecovery, OpenOperation, Outcome,
+                           Store, check_operations, create_database, create_new, migrate_database, recover_database, write_notice)
 
-from .test_core import FileCase
-from .test_operations import TIME, Faulty, MigrationTest, OperationCase
+from .test_core import APP, FileCase
+from .test_operations import TIME, Display, Faulty, MigrationTest, OperationCase, see
 
 BROKEN = sqlite3.OperationalError("disk I/O error")
 
@@ -37,7 +42,7 @@ class FirstCommitTest(OperationCase):
 
     def check_unknown(self, token: str, fault: str) -> None:
         each = self.store.recent[token]
-        self.assertEqual((each.state, each.sent, each.settled), (None, False, False))
+        self.assertEqual((each.state, each.phase, each.settled), (None, Phase.REQUESTED, False))
         stored = self.rows("SELECT state FROM operations WHERE kind = 'task'")
         self.assertEqual(stored, [("intent",)] if fault == "saved" else [])
         self.assertEqual(self.counts(), (1, 0, 0))
@@ -99,14 +104,17 @@ class FirstCommitTest(OperationCase):
 
 
 class AcknowledgeTest(OperationCase):
-    """C2R1-02. Called directly, not through the window, which already leaves out what is open."""
+    """C2R1-02. The store itself, below the presenter, which already leaves out what is open."""
 
     def refused(self, *tokens: str) -> None:
         recent, outcome = dict(self.store.recent), self.store._outcome
         rows = self.rows("SELECT * FROM operations")
-        for _ in range(2):
-            with self.assertRaisesRegex(OpenOperation, "ещё не разобрана"):
-                self.store.acknowledge([*tokens])
+        known = {each.token: each for each in self.store.snapshot().operations} | recent
+        for state in (None, State.APPLIED, State.ABANDONED):  # as it is, and as a wrong report might show it
+            shown = tuple(known[token] if known[token].settled and len(tokens) > 1
+                          else storage.replace(known[token], state=state or known[token].state) for token in tokens)
+            with self.assertRaisesRegex(OpenOperation, "не разобрана или показана не так"):
+                self.store._mark_seen(shown)
             self.assertEqual((self.store.recent, self.store._outcome), (recent, outcome))
             self.assertEqual(self.rows("SELECT * FROM operations"), rows)
 
@@ -125,7 +133,9 @@ class AcknowledgeTest(OperationCase):
         other = Store(self.path)  # it knows the token only from the database
         self.addCleanup(other.close)
         with self.assertRaises(OpenOperation):
-            other.acknowledge([token])
+            other._mark_seen((other._find(token),))
+        see(other, token)  # it may be shown, but that does not mark it
+        self.assertFalse(other.snapshot().operations[-1].settled)
 
     def test_unknown_commits_and_failed_fence(self):
         for number in (1, 2):
@@ -141,7 +151,7 @@ class AcknowledgeTest(OperationCase):
                     self.refused(token)
                     self.blocked()
                     self.store.settle()
-                    self.store.acknowledge([token])
+                    see(self.store)
                     self.assertEqual(self.store.recent, {})
                     self.assertEqual(self.store.snapshot().operations, [])
 
@@ -152,24 +162,25 @@ class AcknowledgeTest(OperationCase):
         self.assertEqual(self.store._outcome, outcome)
         self.refused(outcome)
         self.refused(start, outcome)  # the final one is not acknowledged either
-        self.store.acknowledge([start])
+        see(self.store)
         self.assertEqual(list(self.store.recent), [outcome])
         self.assertIs(self.store.change(1, Status.COMPLETED, "test", result=SIMULATED).status, Status.COMPLETED)
-        self.store.acknowledge([outcome])
+        see(self.store)
+        self.assertEqual((self.store.recent, self.store.snapshot().operations), ({}, []))
 
     def test_final_results_can_be_acknowledged_twice(self):
         self.prepare("task")
         self.perform(self.store, "task")
         self.store._intend(Kind.TASK, "Брошенная", lambda: None, 1)
         self.store.settle()
-        applied, abandoned = self.store.recent
+        shown = tuple(self.store.recent.values())
         self.assertEqual([each.state for each in self.store.recent.values()], [State.APPLIED, State.ABANDONED])
         for _ in range(3):
-            self.store.acknowledge([applied, abandoned])
+            self.store._mark_seen(shown)
             self.assertEqual(self.store.recent, {})
             self.assertEqual(self.store.snapshot().operations, [])
         with self.assertRaises(LookupError):
-            self.store.acknowledge(["f" * 32])
+            self.store._mark_seen((storage.replace(shown[0], token="f" * 32),))
 
     def test_error_keeps_what_the_window_knows(self):
         for fault in ("saved", "lost"):
@@ -179,10 +190,10 @@ class AcknowledgeTest(OperationCase):
                 real, recent = self.store._db, dict(self.store.recent)
                 self.store._db = Faulty(real, {1: fault})
                 with self.assertRaises(sqlite3.OperationalError):
-                    self.store.acknowledge(list(recent))
+                    self.store._mark_seen(tuple(recent.values()))
                 self.store._db = real
                 self.assertEqual(self.store.recent, recent)
-                self.store.acknowledge(list(recent))
+                self.store._mark_seen(tuple(recent.values()))
                 self.assertEqual(self.store.snapshot().operations, [])
 
     def test_answer_that_contradicts_the_database_is_refused(self):
@@ -191,6 +202,177 @@ class AcknowledgeTest(OperationCase):
         (token, each), = self.store.recent.items()
         self.store.recent[token] = storage.replace(each, state=State.ABANDONED)
         self.refused(token)
+
+
+class PresenterTest(OperationCase):
+    """R2-02. Only what has been on the screen, and still is, can be marked as seen."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for name in ("Один", "Два", "Три"):
+            self.store.create_project(name)
+        self.screen = Display()
+        self.presenter = self.store.presenter(self.screen)
+
+    def report(self, *numbers: int) -> Report:
+        found = self.store.snapshot().operations
+        return Report(tuple(Line(f"операция {found[each].token}", (found[each],)) for each in numbers))
+
+    def pending(self) -> int:
+        return self.rows("SELECT count(*) FROM operations WHERE acknowledged = 0")[0][0]
+
+    def refused(self, receipt, error: type = DisplayError) -> None:
+        rows, recent = self.rows("SELECT * FROM operations"), dict(self.store.recent)
+        with self.assertRaises(error):
+            self.presenter.acknowledge(receipt)
+        self.assertEqual((self.rows("SELECT * FROM operations"), self.store.recent), (rows, recent))
+
+    def test_store_has_no_public_way(self):
+        """A1. The token of a final operation is known, but nothing public takes it."""
+        self.assertFalse([name for name in dir(Store) if not name.startswith("_") and
+                          any(word in name for word in ("acknowledge", "seen", "mark"))])
+        self.assertRaises(RuntimeError, self.store.presenter, Display())
+        self.reopen()
+        self.assertEqual((len(self.store.snapshot().operations), self.pending()), (3, 3))
+
+    def test_receipts_that_were_not_issued(self):
+        """A2 and A3."""
+        report = self.report(0, 1)
+        self.refused(None)
+        self.refused(Receipt(report))  # nothing was shown at all
+        first = self.presenter.show(report)
+        self.refused(Receipt(report))
+        self.refused(Receipt(self.report(0, 2)))
+        self.refused(copy.copy(first))
+        second = self.presenter.show(self.report(2))
+        self.refused(first)
+        other = self.folder / "other"
+        other.mkdir()
+        create_database(other / "atm.db")
+        stranger = Store(other / "atm.db")
+        self.addCleanup(stranger.close)
+        stranger.create_project("Один")
+        theirs = stranger.presenter(Display())
+        self.refused(theirs.show(report))
+        with self.assertRaises(DisplayError):
+            theirs.acknowledge(second)
+        self.presenter.acknowledge(second)
+        self.assertEqual([each.project_id for each in self.store.snapshot().operations], [1, 2])
+        self.refused(first)
+
+    def test_operation_of_another_store_is_unknown_here(self):
+        other = self.folder / "other"
+        other.mkdir()
+        create_database(other / "atm.db")
+        stranger = Store(other / "atm.db")
+        self.addCleanup(stranger.close)
+        stranger.create_project("Один")
+        (theirs,) = stranger.recent.values()
+        mine = self.report(0).lines
+        self.refused(self.presenter.show(Report((*mine, Line(f"операция {theirs.token}", (theirs,))))), LookupError)
+
+    def test_line_must_name_its_operations(self):
+        first, second, _ = self.store.recent.values()
+        for text, operations in (("СОХРАНЕНО", (first,)), (f"операция {second.token}", (first,)),
+                                 (f"операция {first.token[:7]}", (first,)), (first.token, (first, second))):
+            with self.assertRaisesRegex(ValueError, "не называет операцию"):
+                Line(text, operations)
+
+    def test_text_that_is_not_there(self):
+        """A5, A6 and the hidden window, without Tk. The real field is in test_gui.py."""
+        report = self.report(0, 1, 2)
+        for name, wrong in (("cut", lambda text: text[:40]), ("last line", lambda text: text.rsplit("\n", 1)[0]),
+                            ("empty", lambda text: ""), ("another", lambda text: text.replace("операция", "Операция", 1))):
+            with self.subTest(name), mock.patch.object(self.screen, "read", lambda: wrong(self.screen.text)):
+                self.assertRaises(DisplayError, self.presenter.show, report)
+                self.refused(None)
+        for name in ("show", "read"):
+            receipt = self.presenter.show(report)
+            with self.subTest(name), mock.patch.object(self.screen, name, side_effect=OSError("no window")):
+                self.assertRaises(OSError, self.presenter.show, report)
+                self.refused(receipt)
+        receipt = self.presenter.show(report)
+        self.screen.text += "\nПовтор отклонён"
+        self.refused(receipt)
+        self.screen.text = report.text
+        self.screen.seen = False
+        self.refused(receipt)
+        self.assertIsNone(self.presenter.show(report))
+        self.screen.seen = True
+        self.refused(receipt)
+        self.assertEqual(self.pending(), 3)
+        self.presenter.acknowledge(self.presenter.show(report))
+        self.assertEqual(self.pending(), 0)
+
+    def test_repeated(self):
+        """A7. COMMIT saved but reported as an error, another window that was first, and the same receipt again."""
+        receipt = self.presenter.show(self.report(0, 1, 2))
+        real, before = self.store._db, self.rows("SELECT * FROM operations")
+        self.store._db = Faulty(real, {1: "lost", 2: "saved"})
+        for pending in (3, 0):
+            recent = dict(self.store.recent)
+            self.assertRaises(sqlite3.OperationalError, self.presenter.acknowledge, receipt)
+            self.assertEqual((self.pending(), self.store.recent), (pending, recent))
+        self.store._db = real
+        size = self.path.read_bytes()
+        for _ in range(2):
+            self.presenter.acknowledge(receipt)
+            self.assertEqual(self.store.recent, {})
+        self.assertEqual(self.path.read_bytes(), size)  # not even written again
+        self.assertEqual(self.rows("SELECT * FROM operations"), [(*row[:-1], 1) for row in before])
+
+    def test_another_window_was_first(self):
+        receipt = self.presenter.show(self.report(0, 1, 2))
+        other = Store(self.path)
+        self.addCleanup(other.close)
+        see(other, *(each.token for each in other.snapshot().operations))
+        self.presenter.acknowledge(receipt)
+        self.assertEqual((self.pending(), self.store.recent), (0, {}))
+
+    def test_database_that_has_changed_in_between(self):
+        """A8 and A9. One bad entry refuses the others as well."""
+        for name, sql, error in (
+                ("another state", "UPDATE operations SET state = 'abandoned', project_id = NULL WHERE id = 3;"
+                                  "UPDATE operations SET subject = 'x' WHERE 0", (OpenOperation, DamagedDatabase)),
+                ("damaged elsewhere", "UPDATE projects SET created_at = 'x' WHERE id = 1", DamagedDatabase)):
+            with self.subTest(name):
+                good = self.path.read_bytes()
+                receipt = self.presenter.show(self.report(0, 1, 2))
+                self.corrupt(*sql.split(";"))
+                self.refused(receipt, error)
+                self.path.write_bytes(good)
+        operations = list(self.store.snapshot().operations)
+        operations[2] = storage.replace(operations[2], state=State.ABANDONED, project_id=None)  # shown wrongly
+        self.store.recent.clear()  # so that only the database can tell
+        lines = tuple(Line(f"операция {each.token}", (each,)) for each in operations)
+        self.refused(self.presenter.show(Report(lines)), OpenOperation)
+        receipt = self.presenter.show(self.report(0, 1, 2))
+        if sys.platform != "win32":  # there the open file cannot be replaced
+            moved = self.path.with_name("moved.db")
+            self.path.rename(moved)
+            moved.with_name("atm.db").write_bytes(moved.read_bytes())
+            self.refused(receipt, ValueError)
+            os.replace(moved, self.path)
+        self.assertEqual(self.pending(), 3)
+        self.presenter.acknowledge(receipt)
+        self.assertEqual(self.pending(), 0)
+
+    def test_only_the_window_uses_it(self):
+        """A10. Read from the source: an underscore alone keeps nobody out."""
+        used = {"_mark_seen": [], "presenter": [], "acknowledge": []}
+        for path in sorted((APP / "atm_app").glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for owner in ast.walk(tree):
+                if isinstance(owner, ast.ClassDef):
+                    for node in ast.walk(owner):
+                        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in used:
+                            used[node.func.attr].append((path.name, owner.name))
+            for name in used:  # and nowhere outside a class, nor without a call
+                every = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr == name
+                         and not (name == "presenter" and isinstance(node.value, ast.Name) and node.value.id == "self")]
+                self.assertEqual(len(every), sum(each[0] == path.name for each in used[name]), (path.name, name))
+        self.assertEqual(used, {"_mark_seen": [("presenter.py", "Presenter")], "presenter": [("gui.py", "App")],
+                                "acknowledge": [("gui.py", "App")]})
 
 
 class IdentityTest(OperationCase):
@@ -306,11 +488,14 @@ class IdentityTest(OperationCase):
     def test_database_of_the_unreleased_build_is_left_alone(self):
         """Its operations have no baseline, and which records are older cannot be proved afterwards."""
         self.path.write_bytes(self.good)
-        self.raw("DROP TABLE baseline")
-        before = self.path.read_bytes()
-        with self.assertRaisesRegex(DamagedDatabase, "нет границы перехода.*v1-backup"):
+        self.raw("DROP TABLE baseline", *(f"DROP TRIGGER {sql.split()[2]}" for sql in storage.ROWS),
+                 "PRAGMA user_version = 2")
+        before, files = self.path.read_bytes(), self.files()
+        with self.assertRaisesRegex(DamagedDatabase, "(?s)создана пробной сборкой ATM.*v1-backup.*ДО обновления.*такой копии нет"):
             Store(self.path)
-        self.assertEqual(self.path.read_bytes(), before)
+        with self.assertRaisesRegex(DamagedDatabase, "создана пробной сборкой ATM"):
+            migrate_database(self.path)
+        self.assertEqual((self.path.read_bytes(), self.files()), (before, files))
 
 
 class MigrationOutcomeTest(OperationCase):
@@ -318,15 +503,19 @@ class MigrationOutcomeTest(OperationCase):
     old, backups, broken_commit, content = (MigrationTest.old, MigrationTest.backups, MigrationTest.broken_commit,
                                             MigrationTest.content)
 
-    def unknown(self, image: bytes, reason: str = "") -> UnknownMigration:
-        with self.assertRaisesRegex(UnknownMigration, f"неизвестно, завершился ли.*{reason}") as caught:
-            migrate_database(self.path)
-        (backup,) = self.backups()
-        self.assertEqual(caught.exception.backup, backup)
-        self.assertIn(str(backup), str(caught.exception))
-        self.assertNotIn("не изменена", str(caught.exception))
-        self.assertEqual(backup.read_bytes(), image)
-        return caught.exception
+    def ends(self, outcome: Outcome, image: bytes, reason: str = "", copy: Copy = Copy.EQUAL) -> Migration:
+        """The path and the condition of the copy are always there."""
+        done = migrate_database(self.path)
+        self.assertEqual((done.outcome, done.verified, done.copy), (outcome, True, copy), done)
+        self.assertRegex("; ".join(done.problems), reason or ".*")
+        self.assertEqual(bool(done.counts), outcome is Outcome.SUCCESS)
+        if copy is Copy.EQUAL:
+            self.assertEqual([done.backup], self.backups())
+            self.assertEqual(done.backup.read_bytes(), image)
+        return done
+
+    def unknown(self, image: bytes, reason: str = "") -> Migration:
+        return self.ends(Outcome.UNKNOWN, image, reason)
 
     def after_commit(self, action, fault: str = "saved"):
         """Do something right after COMMIT, while it reports an error."""
@@ -378,8 +567,7 @@ class MigrationOutcomeTest(OperationCase):
 
         image = self.old()
         with mock.patch.object(storage, "connect", stuck):  # closing the connection has undone it, and that is checked
-            with self.assertRaisesRegex(ValueError, "осталась версии 1.*COMMIT failed.*ROLLBACK failed.*v1-backup"):
-                migrate_database(self.path)
+            self.ends(Outcome.FAILED, image, "COMMIT failed.*ROLLBACK failed")
         self.assertEqual(self.path.read_bytes(), image)
         self.assertRaises(NeedsMigration, Store, self.path)
         self.backups()[0].unlink()
@@ -389,9 +577,9 @@ class MigrationOutcomeTest(OperationCase):
             self.unknown(image, "unreadable")
         self.backups()[0].unlink()
         first.clear()
-        with mock.patch.object(storage, "connect", stuck), mock.patch.object(storage, "is_unchanged", return_value=False), \
-                mock.patch.object(storage, "add_operations", side_effect=BROKEN):  # not even COMMIT was tried
-            self.unknown(image, "disk I/O error; отменить запись не удалось: ROLLBACK failed")
+        with mock.patch.object(storage, "connect", stuck), mock.patch.object(storage, "is_unchanged", side_effect=[True, False]), \
+                mock.patch.object(storage, "upgrade", side_effect=BROKEN):  # not even COMMIT was tried
+            self.unknown(image, "disk I/O error; отменить запись не удалось: OperationalError: ROLLBACK failed")
 
     def test_ctrl_c_at_commit(self):
         for fault in ("saved", "lost"):
@@ -403,28 +591,24 @@ class MigrationOutcomeTest(OperationCase):
 
                 with self.after_commit(stop, fault):
                     if fault == "saved":
-                        done = migrate_database(self.path)
-                        self.assertEqual(done.backup.read_bytes(), image)
+                        self.ends(Outcome.SUCCESS, image, "KeyboardInterrupt")
                         self.open()
                         self.store.close()
                     else:
-                        with self.assertRaisesRegex(ValueError, "осталась версии 1.*v1-backup"):
-                            migrate_database(self.path)
+                        self.ends(Outcome.FAILED, image, "KeyboardInterrupt")
                         self.assertEqual(self.path.read_bytes(), image)
                 self.backups()[0].unlink()
 
     def test_error_before_commit_is_never_called_unknown(self):
         image = self.old()
-        with mock.patch.object(storage, "add_operations", side_effect=BROKEN), \
-                self.assertRaisesRegex(ValueError, "осталась версии 1.*disk I/O error.*v1-backup"):
-            migrate_database(self.path)
+        with mock.patch.object(storage, "upgrade", side_effect=BROKEN):
+            self.ends(Outcome.FAILED, image, "disk I/O error")
         self.assertEqual(self.path.read_bytes(), image)
 
     def test_copy_that_is_damaged_afterwards(self):
         image = self.old()
-        with self.after_commit(lambda: self.backups()[0].write_bytes(b"theirs"), ""), \
-                self.assertRaisesRegex(UnknownMigration, "копия отличается.*v1-backup"):
-            migrate_database(self.path)
+        with self.after_commit(lambda: self.backups()[0].write_bytes(b"theirs"), ""):
+            self.ends(Outcome.UNKNOWN, image, copy=Copy.DIFFERENT)
         self.assertNotEqual(self.path.read_bytes(), image)
 
     def test_success_is_reported_only_for_the_old_records(self):
@@ -445,7 +629,7 @@ class MigrationOutcomeTest(OperationCase):
             other.close()
 
         with self.after_commit(write, ""):
-            self.assertEqual(migrate_database(self.path).projects + 1, len(self.rows("SELECT id FROM projects")))
+            self.assertEqual(migrate_database(self.path).counts[0] + 1, len(self.rows("SELECT id FROM projects")))
 
     def test_replaced_file(self):
         image = self.old()
@@ -458,7 +642,7 @@ class MigrationOutcomeTest(OperationCase):
                     os.replace(other, self.path)
 
             with self.after_commit(replace):
-                migrate_database(self.path)
+                self.ends(Outcome.SUCCESS, image)
             return
         with self.after_commit(lambda: os.replace(other, self.path)):
             self.unknown(image, "заменён другим")
@@ -594,6 +778,76 @@ class DiagnosticsTest(OperationCase):
         self.assertEqual(self.beside("-wal").read_bytes(), b"")
         self.beside("-wal").unlink()
         self.open()
+
+class TextTest(OperationCase):
+    """R2-07. Text that is not UTF-8, in every text column: the record and the field are named, never the content."""
+    old = MigrationTest.old
+    MARKER = "MARKER"
+    OLD = {"projects": ("name", "created_at"),
+           "tasks": ("title", "description", "assignee", "status", "result", "error", "created_at", "updated_at"),
+           "events": ("at", "from_status", "to_status", "note")}
+    NAMES = {"projects": "проект #1", "tasks": "задача #1", "events": "событие #1", "operations": "операция #1"}
+
+    def check_columns(self, columns: dict[str, tuple[str, ...]], action, prepared: bytes,
+                      begin=lambda: None) -> None:
+        for table, names in columns.items():
+            for name in names:
+                with self.subTest(table, column=name):
+                    self.store.close()  # or it would go on with the pages that it knows
+                    self.path.write_bytes(prepared)
+                    begin()
+                    self.corrupt(f"UPDATE {table} SET {name} = CAST(x'{self.MARKER.encode().hex()}ff22' AS TEXT)"
+                                 " WHERE id = 1")
+                    before = self.path.read_bytes()
+                    with contextlib.redirect_stderr(io.StringIO()) as errors:
+                        with self.assertRaisesRegex(DamagedDatabase, f"{self.NAMES[table]}: в поле {name} не текст "
+                                                                     "UTF-8") as caught:
+                            action()
+                    shown = "".join(traceback.format_exception(caught.exception)) + errors.getvalue()
+                    self.assertNotIn(self.MARKER, shown)
+                    self.assertEqual(self.path.read_bytes(), before)
+
+    def corrupt(self, *statements: str) -> None:
+        """Also for the older versions, whose triggers are others."""
+        db = sqlite3.connect(self.path)
+        triggers = [row[0] for row in db.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger'")]
+        db.close()
+        self.raw("PRAGMA ignore_check_constraints = ON", "BEGIN", *(f"DROP TRIGGER {sql.split()[2]}" for sql in triggers),
+                 *statements, *triggers)
+
+    def test_opening(self):
+        self.prepare("run")
+        self.perform(self.store, "run")
+        self.store.close()
+        self.check_columns(self.OLD | {"operations": ("token", "kind", "subject", "state")}, lambda: Store(self.path),
+                           self.path.read_bytes())
+
+    def test_open_window(self):
+        self.prepare("run")
+        self.perform(self.store, "run")
+        good = self.path.read_bytes()
+        self.check_columns(self.OLD, lambda: self.store.snapshot(), good, self.open)
+        self.check_columns(self.OLD, lambda: self.perform(self.store, "project"), good, self.open)
+
+    def test_before_a_migration_and_during_a_recovery(self):
+        image = self.old()
+        self.check_columns(self.OLD, lambda: migrate_database(self.path), image)
+        self.assertEqual(sorted(self.files()), ["atm.db"])
+
+        def recover():
+            self.beside("-journal").write_bytes(b"")
+            try:
+                recover_database(self.path)
+            finally:
+                self.beside("-journal").unlink()
+
+        self.check_columns(self.OLD, recover, image)
+        self.assertEqual(sorted(self.files()), ["atm.db"])
+
+    def test_error_text_of_sqlite_is_not_repeated(self):
+        error = sqlite3.OperationalError("Could not decode to UTF-8 column 'x' with text 'MARKER'")
+        self.assertEqual(storage.message(error), "OperationalError: в базе есть текст не в UTF-8")
+        self.assertEqual(storage.message(ValueError("a\x07\nb" + "x" * 900)), "a  b" + "x" * 496)
 
 
 del MigrationTest  # imported for its fixtures only

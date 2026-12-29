@@ -5,8 +5,11 @@ marks the intent as applied. If anything goes wrong, a third one, the fence, mar
 been applied. All three take the write lock, so after the fence the change cannot be committed any more, however late
 it comes. That is what makes "saved" and "not saved" exact, also after a restart.
 
-The triggers of the database ask the function atm_writer about each row. Only a Store registers it, and it knows only
-the one row that the store is about to write. So a window of an older ATM that is still open cannot write anything.
+The triggers of the database ask two functions about each row: atm_writer before it is written and atm_row afterwards.
+Only a Store registers them, on its own connection, and they know only the one row that the store has announced, with
+every column. So a mistake in this file is refused, and so is a window of an older ATM that is still open: it cannot
+get a function that its own code does not register. A later ATM that changes what is written must again ask for
+something that this one does not have: a new version of the database and another name of the function.
 
 SQLite never touches the path of a database in the run that creates it, and it opens an existing database only after
 ATM has recognized the file itself. A program that ignores locks can still interfere between the last check and the
@@ -26,17 +29,19 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from typing import BinaryIO, TypeVar
 
-from .model import (RESULTS, SIMULATED, TRANSITIONS, Event, InvalidTransition, Kind, Operation, Project, Snapshot,
-                    State, Status, Task)
+from .model import (RESULTS, SIMULATED, TRANSITIONS, Change, Event, InvalidTransition, Kind, Operation, Phase, Project,
+                    Snapshot, State, Status, Task)
+from .presenter import Presenter, Surface, safe
 
 T = TypeVar("T")
 Row = tuple[str | int | None, ...]
 
 APPLICATION_ID = 0x41544D50  # "ATMP": differs from the prototype, so neither can open the other's file
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3  # the comment above tells when it has to change
 NOTICE = "atm-notice-"  # these names belong to ATM's notices, so a new database cannot take one
 NOTICE_ATTEMPTS = 3
 SIDECARS = ("-journal", "-wal", "-shm")  # files that SQLite keeps next to a database
@@ -155,8 +160,32 @@ OPERATIONS = (
         BEGIN SELECT RAISE(ABORT, 'ATM never does this'); END"""
       for table, action in (("projects", "UPDATE"), ("projects", "DELETE"), ("tasks", "DELETE"))),
 )
-SCHEMA = SCHEMA_V1 + OPERATIONS
-SCHEMAS = {1: SCHEMA_V1, 2: SCHEMA}
+COLUMNS = {
+    "projects": ("id", "name", "created_at"),
+    "tasks": ("id", "project_id", "title", "description", "assignee", "status", "result", "error", "created_at",
+              "updated_at"),
+    "events": ("id", "task_id", "at", "from_status", "to_status", "note"),
+    "operations": ("id", "token", "kind", "subject", "state", "project_id", "task_id", "event_id", "acknowledged"),
+}
+
+
+def pass_columns(table: str, *rows: str) -> str:
+    return ", ".join((f"'{table}'", *(f"{row}.{name}" for row in rows for name in COLUMNS[table])))
+
+
+# AFTER, because only then the row has its number. Deletions need no such trigger: the ones above refuse them all
+ROWS = tuple(f"""CREATE TRIGGER {table}_{action.lower()}_row AFTER {action} ON {table}
+        WHEN atm_row({pass_columns(table, *rows)}) IS NOT 1
+        BEGIN SELECT RAISE(ABORT, 'not the announced row'); END"""
+             for table in COLUMNS for action, rows in (("INSERT", ("NEW",)), ("UPDATE", ("OLD", "NEW"))))
+SCHEMA_V2 = SCHEMA_V1 + OPERATIONS
+SCHEMA = SCHEMA_V2 + ROWS
+SCHEMAS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA}
+# What each kind of operation writes when it is applied: table, and whether the row is new
+WRITES = {kind: (("tasks", False), ("events", True), ("operations", False)) for kind in Kind} | {
+    Kind.PROJECT: (("projects", True), ("operations", False)),
+    Kind.TASK: (("tasks", True), ("events", True), ("operations", False)),
+    Kind.START: (("tasks", False), ("events", True), ("operations", False), ("operations", True))}
 
 
 def now() -> str:
@@ -176,16 +205,7 @@ class NeedsRecovery(Exception):
 
 
 class NeedsMigration(Exception):
-    """A database of an earlier ATM. It is not even opened until the user agrees."""
-
-
-class UnknownMigration(Exception):
-    """COMMIT may have worked, but the file could not be checked afterwards. The verified copy is still there."""
-
-    def __init__(self, backup: Path, reason: object) -> None:
-        super().__init__(f"неизвестно, завершился ли переход на новую версию: {clean(str(reason), 300)}. "
-                         f"Проверенная копия прежней базы: {backup}")
-        self.backup = backup
+    """A database of an earlier ATM. It is not changed until the user agrees, and version 1 is not even opened."""
 
 
 class OpenOperation(ValueError):
@@ -200,12 +220,29 @@ class Recovered:
     events: int
 
 
+class Outcome(Enum):
+    SUCCESS = "success"  # the file was opened again as a complete new version, and the copy is still exact
+    FAILED = "failed"  # the file is byte for byte what it was
+    UNKNOWN = "unknown"  # neither could be proved
+
+
+class Copy(Enum):
+    """The backup as it is now, compared with what the database was before the change."""
+    EQUAL = "совпадает с прежней базой"
+    DIFFERENT = "отличается от прежней базы"
+    MISSING = "не найдена"
+    UNREADABLE = "не читается"
+
+
 @dataclass(frozen=True)
-class Migrated:
+class Migration:
+    """What became of a migration, from the moment when a backup file exists. Its path is never left out."""
+    outcome: Outcome
     backup: Path
-    projects: int
-    tasks: int
-    events: int
+    verified: bool  # the backup had passed its check before the change was begun
+    copy: Copy
+    problems: tuple[str, ...] = ()
+    counts: tuple[int, ...] = ()  # projects, tasks and events, only after a success
 
 
 # Where a database may be
@@ -484,10 +521,9 @@ def create_database(path: Path) -> list[str]:
                          "не изменены. Сохраните их копии и проверьте, не осталось ли в них нужных данных")
     memory = sqlite3.connect(":memory:", isolation_level=None)
     try:
-        for statement in (f"PRAGMA application_id = {APPLICATION_ID}", f"PRAGMA user_version = {SCHEMA_VERSION}",
-                          *SCHEMA_V1):
+        for statement in (f"PRAGMA application_id = {APPLICATION_ID}", *SCHEMA_V1):
             memory.execute(statement)
-        add_operations(memory)
+        upgrade(memory, 1)
         image = memory.serialize()
     finally:
         memory.close()
@@ -495,12 +531,19 @@ def create_database(path: Path) -> list[str]:
     return sidecars(path)
 
 
-def add_operations(db: sqlite3.Connection) -> None:
-    """Everything that version 2 adds. The baseline remembers which records are older and so have no operation."""
-    for statement in OPERATIONS:
+def upgrade(db: sqlite3.Connection, version: int) -> None:
+    """Everything that is added to a database of this version. The records that it has are not touched.
+
+    The baseline remembers which records are older than the operations and so have none.
+    """
+    if version < 2:
+        for statement in OPERATIONS:
+            db.execute(statement)
+            if statement == BASELINE:
+                db.execute("INSERT INTO baseline VALUES(1, ?, ?, ?)", highest(db))
+    for statement in ROWS:
         db.execute(statement)
-        if statement == BASELINE:
-            db.execute("INSERT INTO baseline VALUES(1, ?, ?, ?)", highest(db))
+    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def highest(db: sqlite3.Connection) -> list[int]:
@@ -577,107 +620,177 @@ def count_records(db: sqlite3.Connection) -> list[int]:
     return [db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in ("projects", "tasks", "events")]
 
 
-def back_up(path: Path, image: bytes) -> Path:
-    """Save the image under a new name and prove that it can be read back as a complete ATM database."""
-    backup = path.with_name(f"{path.stem}-v1-backup-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(4)}.db")
-    folder = os.stat(path.parent)
-    publish(backup, image)
+def message(error: BaseException) -> str:
+    """One short line for the user, without what the database holds. SQLite repeats text that it could not decode."""
+    text = str(error)
+    if isinstance(error, sqlite3.Error) and "decode" in text:
+        text = "в базе есть текст не в UTF-8"
+    return f"{safe(text)[:500]}" if isinstance(error, ValueError) else f"{type(error).__name__}: {safe(text)[:500]}"
+
+
+def old_copies(path: Path) -> list[str]:
+    """Names of all backups in the folder, for a user whose last migration was interrupted.
+
+    A database that was recovered since has another name than the one that its backup was made from.
+    """
+    return sorted(each.name for each in path.parent.iterdir()
+                  if re.fullmatch(r".+-v[0-9]+-backup-[-0-9a-f]+\.db", each.name))
+
+
+def verify_backup(backup: Path, folder: os.stat_result) -> None:
+    """Prove that the copy can be read back as a complete ATM database."""
+    sync_folder(backup.parent, folder)
+    with recognized(backup) as (file, header, names):
+        db = connect(backup)
+        try:
+            if names or not is_same(backup, file, header):
+                raise ValueError("рядом с копией появились чужие файлы")
+            db.execute("BEGIN")
+            check_database(db)
+            db.execute("COMMIT")
+        finally:
+            db.close()
+
+
+def look_at_copy(backup: Path, image: bytes) -> Copy:
     try:
-        sync_folder(backup.parent, folder)
-        with recognized(backup) as (file, header, names):
-            db = connect(backup)
-            try:
-                if names or not is_same(backup, file, header):
-                    raise ValueError("рядом с копией появились чужие файлы")
-                db.execute("BEGIN")
-                check_database(db)
-                db.execute("COMMIT")
-            finally:
-                db.close()
-        check_backup(backup, image)
-    except Exception as error:
-        raise ValueError(f"резервная копия {backup} не прошла проверку, база не изменена: {error}") from error
-    return backup
+        with open_file(backup) as file:
+            return Copy.EQUAL if file.readall() == image else Copy.DIFFERENT
+    except FileNotFoundError:
+        return Copy.MISSING
+    except Exception:
+        return Copy.UNREADABLE
 
 
-def check_backup(backup: Path, image: bytes) -> None:
-    with open_file(backup) as file:
-        if file.readall() != image:
-            raise ValueError("копия отличается от базы")
+def migrate_database(path: Path) -> Migration:
+    """Bring an older database to this version, after saving a verified copy. Old rows are not touched.
 
-
-def migrate_database(path: Path) -> Migrated:
-    """Add the table of operations to a version 1 database, after saving a verified copy. Old rows are not touched.
-
-    The write lock is held from before the copy until the end, so no ATM window can change anything in between. Our own
-    descriptor stays open as long: on Linux closing it would drop that lock.
-
-    Returns only if the original file has been opened again as a complete version 2. A ValueError means that it is
-    unchanged. Whatever cannot be proved either way is an UnknownMigration.
+    An exception means that nothing was changed and no copy exists. As soon as there is one, whatever happens ends in
+    a Migration that names it. The answer is read from the files, never from the errors, and never depends on the
+    connection that made the change.
     """
     path = path.resolve()
     check_place(path.parent)
-    with recognized(path) as (file, header, names):
-        if names or is_wal(header):
-            raise NeedsRecovery(names)
-        if number(header, 60) != 1:
-            raise ValueError(f"база уже не версии 1: {path}")
-        db = connect(path)
+    attempt = Attempt(path)
+    try:
+        with recognized(path) as (file, header, names):
+            if names or is_wal(header):
+                raise NeedsRecovery(names)
+            if number(header, 60) == SCHEMA_VERSION:
+                raise ValueError(f"база уже новой версии: {path}")
+            attempt.run(file, header)
+            attempt.decide(file, header)
+    except BaseException as error:
+        if attempt.backup is None:
+            raise
+        attempt.problem(error)
+    return attempt.result()
+
+
+class Attempt:
+    """One migration. It keeps what is known, so that an error at any step cannot hide it."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.image = b""
+        self.backup: Path | None = None
+        self.verified = False
+        self.sent = False  # the change may have reached the file
+        self.problems: list[str] = []
+        self.outcome = Outcome.UNKNOWN
+        self.counts: tuple[int, ...] = ()
+
+    def problem(self, error: BaseException) -> None:
+        self.problems.append(message(error))
+
+    def result(self) -> Migration:
         try:
-            if not is_same(path, file, header):
+            copy = look_at_copy(self.backup, self.image)
+        except BaseException as error:  # Ctrl+C
+            self.problem(error)
+            copy = Copy.UNREADABLE
+        # A proved new version without its copy is not a success: the user was promised both
+        outcome = (Outcome.UNKNOWN if self.outcome is Outcome.SUCCESS and copy is not Copy.EQUAL else self.outcome)
+        return Migration(outcome, self.backup, self.verified, copy, tuple(self.problems),
+                         self.counts if outcome is Outcome.SUCCESS else ())
+
+    def run(self, file: BinaryIO, header: bytes) -> None:
+        """The write lock is held from before the copy until the end, so no ATM window can change anything in between.
+
+        Our own descriptor stays open as long: on Linux closing it would drop that lock.
+        """
+        db = connect(self.path)
+        try:
+            if not is_same(self.path, file, header):
                 raise ValueError("во время проверки другая программа изменила базу. ATM её не изменил")
             db.execute("PRAGMA synchronous = EXTRA")
             db.execute("BEGIN IMMEDIATE")
             check_database(db)
-            counts = count_records(db)
-            image = db.serialize()
-            backup = back_up(path, image)
-            problem, sent = change_version(db, path, file, header, image)
-        finally:
-            db.close()
-        try:
-            check_backup(backup, image)
-            unchanged = is_unchanged(path, file, header, image)
-            if sent and not unchanged:
-                check_migrated(path, file, image)
+            self.image = db.serialize()
+            self.back_up(number(header, 60))
+            self.change(db, file, header)
         except BaseException as error:
-            raise UnknownMigration(backup, f"{problem}; {error}" if problem else error) from error
-    reason = f"{clean(str(problem), 300)}. Проверенная копия: {backup}"
-    if unchanged:
-        raise ValueError(f"база не изменена и осталась версии 1: {reason}") from problem
-    if not sent:
-        raise ValueError("ATM базу не изменил, но её или файлы рядом с ней изменила другая программа. Проверьте их до "
-                         f"новой попытки: {reason}") from problem
-    return Migrated(backup, *counts)
+            if self.backup is None:
+                raise
+            self.problem(error)
+        finally:
+            try:
+                db.close()
+            except BaseException as error:
+                if self.backup is None:
+                    raise
+                self.problem(error)
 
-
-def change_version(db: sqlite3.Connection, path: Path, file: BinaryIO, header: bytes,
-                   image: bytes) -> tuple[BaseException | None, bool]:
-    """The change itself. What became of it is found out from the file, so an error is only returned as the reason.
-
-    The second value is False only if COMMIT was never sent and everything has been undone.
-    """
-    sent = False
-    try:
-        file.seek(0)
-        if file.readall() != image or not is_same(path, file, header):
-            raise ValueError("база изменилась во время копирования")
-        counts = count_records(db)
-        add_operations(db)
-        db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        check_database(db)
-        if count_records(db) != counts:
-            raise ValueError("число записей изменилось")
-        sent = True
-        db.execute("COMMIT")
-    except BaseException as error:
+    def back_up(self, version: int) -> None:
+        backup = self.path.with_name(f"{self.path.stem}-v{version}-backup-{datetime.now():%Y%m%d-%H%M%S}-"
+                                     f"{secrets.token_hex(4)}.db")
+        folder = os.stat(self.path.parent)
         try:
+            publish(backup, self.image)
+        except BaseException:
+            if look_at_copy(backup, self.image) is Copy.EQUAL:  # interrupted right after the file got its name
+                self.backup = backup
+            raise
+        self.backup = backup
+        try:
+            verify_backup(backup, folder)
+            if look_at_copy(backup, self.image) is not Copy.EQUAL:
+                raise ValueError("копия отличается от базы")
+        except Exception as error:
+            raise ValueError(f"резервная копия не прошла проверку, обновление не начато: {message(error)}") from error
+        self.verified = True
+
+    def change(self, db: sqlite3.Connection, file: BinaryIO, header: bytes) -> None:
+        try:
+            if not is_unchanged(self.path, file, header, self.image):
+                raise ValueError("база изменилась во время копирования")
+            counts = count_records(db)
+            upgrade(db, number(header, 60))
+            check_database(db)
+            if count_records(db) != counts:
+                raise ValueError("число записей изменилось")
+            self.sent = True
+            db.execute("COMMIT")
+        except BaseException as error:
+            self.problem(error)
             if db.in_transaction:
-                db.execute("ROLLBACK")
-        except BaseException as second:
-            return ValueError(f"{error}; отменить запись не удалось: {second}"), True
-        return error, sent
-    return None, True
+                try:
+                    db.execute("ROLLBACK")
+                except BaseException as second:
+                    self.sent = True
+                    self.problems.append(f"отменить запись не удалось: {message(second)}")
+
+    def decide(self, file: BinaryIO, header: bytes) -> None:
+        try:
+            if is_unchanged(self.path, file, header, self.image):
+                self.outcome = Outcome.FAILED
+            elif not self.sent:
+                raise ValueError("ATM базу не изменил, но её или файлы рядом с ней изменила другая программа")
+            else:
+                self.counts = check_migrated(self.path, file, self.image, self.problem)
+                self.outcome = Outcome.SUCCESS
+        except BaseException as error:
+            self.problem(error)
 
 
 def is_unchanged(path: Path, file: BinaryIO, header: bytes, image: bytes) -> bool:
@@ -685,10 +798,12 @@ def is_unchanged(path: Path, file: BinaryIO, header: bytes, image: bytes) -> boo
     return file.readall() == image and is_same(path, file, header)
 
 
-def check_migrated(path: Path, file: BinaryIO, image: bytes) -> None:
-    """Prove that the original file is now a complete version 2 which still holds every old record.
+def check_migrated(path: Path, file: BinaryIO, image: bytes, report: Callable[[Exception], None]) -> tuple[int, ...]:
+    """Prove that the original file is now a complete new version which still holds every old record.
 
-    Another window may already have added new ones, so only the records up to the baseline are compared.
+    Another window may already have added new ones, so only the old ones are compared. An operation that was open may
+    have been settled since, and a final one may have been marked as seen. Returns the numbers of the old records.
+    An error of closing is only reported: it does not change what was read.
     """
     if not os.path.samestat(os.stat(path), os.fstat(file.fileno())):
         raise ValueError("файл базы заменён другим")
@@ -696,20 +811,33 @@ def check_migrated(path: Path, file: BinaryIO, image: bytes) -> None:
     old = sqlite3.connect(":memory:")
     try:
         old.deserialize(image)
+        version = old.execute("PRAGMA user_version").fetchone()[0]
         limits = highest(old)
+        baseline = "SELECT projects, tasks, events FROM baseline"
         with store._transaction("DEFERRED"):
-            if [*store._db.execute("SELECT projects, tasks, events FROM baseline").fetchone()] != limits:
+            expected = limits if version < 2 else [*old.execute(baseline).fetchone()]
+            if [*store._db.execute(baseline).fetchone()] != expected:
                 raise ValueError("граница перехода не совпадает с копией")
             for table, fields, limit in zip(("projects", "tasks", "events"),
                                             ("*", "id, project_id, title, description, created_at", "*"), limits):
                 query = f"SELECT {fields} FROM {table} WHERE id <= ? ORDER BY id"
-                if old.execute(query, (limit,)).fetchall() != [tuple(row) for row in store._db.execute(query, (limit,))]:
+                now_there = [tuple(row) for row in store._db.execute(query, (limit,))]
+                if old.execute(query, (limit,)).fetchall() != now_there:
                     raise ValueError(f"прежние записи в {table} отличаются от копии")
+            for row in old.execute("SELECT * FROM operations") if version > 1 else ():
+                now_there = store._db.execute("SELECT * FROM operations WHERE id = ?", (row[0],)).fetchone()
+                same = 4 if row[4] == State.INTENT.value else 8  # columns that cannot have changed since
+                if now_there is None or tuple(now_there)[:same] != row[:same]:
+                    raise ValueError("прежние записи в operations отличаются от копии")
         if not os.path.samestat(store._file, os.fstat(file.fileno())):
             raise ValueError("файл базы заменён другим")
+        return tuple(count_records(old))
     finally:
-        store.close()
-        old.close()
+        for each in (store, old):
+            try:
+                each.close()
+            except Exception as error:
+                report(error)
 
 
 # Checking the contents
@@ -748,10 +876,10 @@ def broken(place: str, problem: str) -> DamagedDatabase:
 
 
 def check_text(row: sqlite3.Row, *names: str, optional: tuple[str, ...] = ()) -> None:
-    """SQLite lets a TEXT column hold bytes, and the window cannot show them."""
+    """SQLite lets a TEXT column hold any bytes. connect() leaves those that are not UTF-8 as they are."""
     for name in names + optional:
         if not isinstance(row[name], str) and not (name in optional and row[name] is None):
-            raise ValueError(f"в поле {name} не текст")
+            raise ValueError(f"в поле {name} не текст UTF-8")
 
 
 def check_numbers(row: sqlite3.Row, *names: str, optional: tuple[str, ...] = ()) -> None:
@@ -897,6 +1025,15 @@ def check_operations(db: sqlite3.Connection, projects: dict[int, Project], tasks
             raise broken("операции", f"последняя запись в {table} имеет номер {found}, а по операциям должна {expected}")
 
 
+NO_BASELINE = (
+    "база создана пробной сборкой ATM, которая не выпускалась, или повреждена. В ней нет сведений, без которых ATM не "
+    "может проверить список операций, поэтому он её не открывает и не обновляет. ATM ничего не изменил, все данные "
+    "остались в этом файле.\n\n"
+    "Сохраните этот файл и все файлы рядом с ним. Не удаляйте, не переименовывайте и не заменяйте их. Рядом может лежать "
+    "копия с «-v1-backup-» в имени. Это состояние ДО обновления: проектов, задач и событий, созданных позже, в ней НЕТ. "
+    "Если база сразу была создана этой сборкой, такой копии нет.\n\nЧтобы начать заново, укажите ATM другой путь")
+
+
 def check_database(db: sqlite3.Connection) -> None:
     """The whole database, inside the caller's transaction. Records come first, because their errors name a place."""
     if db.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID:
@@ -906,9 +1043,7 @@ def check_database(db: sqlite3.Connection) -> None:
         raise ValueError(f"неподдерживаемая версия базы ATM: {version}")
     found = {row[0] for row in db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")}
     if version == 2 and BASELINE not in found:
-        raise DamagedDatabase("в базе версии 2 нет границы перехода: её создала пробная сборка ATM, которая не "
-                              "выпускалась, или она повреждена. ATM её не изменил. Откройте копию *-v1-backup-*, если "
-                              "она есть")
+        raise DamagedDatabase(NO_BASELINE)
     if found != set(SCHEMAS[version]):
         raise DamagedDatabase("структура базы ATM изменена или неполна")
     projects = [read_project(row) for row in db.execute("SELECT * FROM projects ORDER BY id")]
@@ -935,7 +1070,32 @@ def connect(path: Path) -> sqlite3.Connection:
     """Open an existing file. SQLite looks at the files next to it only when the first statement runs."""
     db = sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, isolation_level=None)
     db.row_factory = sqlite3.Row
+    db.text_factory = decode
     return db
+
+
+def decode(data: bytes) -> str | bytes:
+    """Text that is not UTF-8 stays bytes, so check_text can name its record. SQLite's own error would repeat it."""
+    try:
+        return data.decode()
+    except UnicodeDecodeError:
+        return data
+
+
+def check_version_2(path: Path, file: BinaryIO, header: bytes) -> None:
+    """Before the user is asked anything. A database without a baseline must not be offered a migration.
+
+    This only reads: SQLite opens the file, but nothing is written to it.
+    """
+    db = connect(path)
+    try:
+        if not is_same(path, file, header):
+            raise ValueError("во время проверки другая программа изменила базу или файл рядом с ней. ATM базу не открыл")
+        db.execute("BEGIN")
+        check_database(db)
+        db.execute("COMMIT")
+    finally:
+        db.close()
 
 
 def clean(text: str, limit: int = SUBJECT) -> str:
@@ -954,6 +1114,8 @@ class Store:
             if names or is_wal(header):
                 raise NeedsRecovery(names)
             if number(header, 60) != SCHEMA_VERSION:
+                if number(header, 60) == 2:
+                    check_version_2(path, file, header)
                 raise NeedsMigration
             self._db = connect(path)
             try:
@@ -968,15 +1130,23 @@ class Store:
         self.recent: dict[str, Operation] = {}
         self._outcome: str | None = None  # token of the outcome that a simulation in this window still owes
         self._own: set[int] = set()  # events written by this window
-        self._announced: tuple[str, Row] | None = None  # token and the only row that may be written now
+        self._announced: tuple[str, Row] | None = None  # for atm_writer: token, and what it is asked about
+        self._expected: Change | None = None  # for atm_row: the only row that may be written now
+        self._written: list[Change] = []  # by the transaction that is running
+        self._pending: list[str] = []  # operations that depend on its COMMIT
+        self._unrecorded: set[str] = set()  # settled, and certainly without a record in the database
+        self._presented = False
         # Our own descriptor is closed by now: on Linux closing it later would drop the locks of SQLite
         try:
             self._db.execute("PRAGMA foreign_keys = ON")
             # Without EXTRA the last change may be undone if the power fails right after COMMIT
             self._db.execute("PRAGMA synchronous = EXTRA")
-            # Without this SQLite would not run atm_writer in a trigger, and every write would fail
+            # Without this SQLite would not run our functions in a trigger, and every write would fail
             self._db.execute("PRAGMA trusted_schema = ON")
+            # With this a REPLACE runs the triggers that refuse a deletion. Otherwise it would remove a row silently
+            self._db.execute("PRAGMA recursive_triggers = ON")
             self._db.create_function("atm_writer", -1, self._authorize)
+            self._db.create_function("atm_row", -1, self._compare)
             with self._transaction("DEFERRED"):
                 self._seen = self._last_event()
         except BaseException:
@@ -999,46 +1169,109 @@ class Store:
         self._db.close()
 
     def _authorize(self, *row: str | int | None) -> str:
-        """atm_writer, called by the triggers for every row. An announcement is good for one row."""
+        """atm_writer: may this row be written, and for which operation? An announcement is good for one row."""
         token, expected = self._announced or ("", None)
         self._announced = None
         return token if row == expected else ""
 
-    def _write(self, token: str, row: Row, sql: str, values: tuple) -> sqlite3.Cursor:
-        """The only way to change a row. The triggers compare it with the announcement and with the open operation."""
-        self._announced = token, row
+    def _compare(self, table: str, *values: str | int | None) -> int:
+        """atm_row: is the row, as it is now in the table, exactly the announced one? Each column counts."""
+        change, self._expected = self._expected, None
+        if change is None or table != change.table:
+            return 0
+        expected = (change.before or ()) + change.after
+        if [(type(each), each) for each in values] != [(type(each), each) for each in expected]:
+            return 0
+        self._written.append(change)
+        return 1
+
+    def _write(self, token: str, change: Change) -> None:
+        """The only way to change a row. The statement and both announcements are made from the same change."""
+        names, new = COLUMNS[change.table], dict(zip(COLUMNS[change.table], change.after))
+        if change.before is None:
+            sql = f"INSERT INTO {change.table}({', '.join(names)}) VALUES({', '.join('?' * len(names))})"
+            values = change.after
+        else:
+            sql = f"UPDATE {change.table} SET {', '.join(f'{name} = ?' for name in names[1:])} WHERE id = ?"
+            values = (*change.after[1:], change.before[0])
+        about: dict[tuple[str, bool], Callable[[], Row]] = {
+            ("projects", True): lambda: ("project", new["name"]),
+            ("tasks", True): lambda: ("task", new["project_id"], new["title"], new["description"]),
+            ("tasks", False): lambda: ("status", new["id"], change.before[names.index("status")], new["status"]),
+            ("events", True): lambda: ("event", new["task_id"], new["from_status"], new["to_status"]),
+            ("operations", True): lambda: ("intent", new["kind"], new["subject"], new["project_id"], new["task_id"]),
+            ("operations", False): lambda: ("end", new["state"], new["acknowledged"], new["project_id"],
+                                            new["task_id"], new["event_id"])}
+        announcement = token, about[change.table, change.before is None]()
+        if token in self._pending and self.recent[token].phase is Phase.RECORDED:
+            self._mark(token, State.INTENT, Phase.STARTED)
+        done = len(self._written)
+        self._announced, self._expected = announcement, change
         try:
-            return self._db.execute(sql, values)
+            self._db.execute(sql, values)
         finally:
-            self._announced = None
+            self._announced = self._expected = None
+        if self._written[done:] != [change]:
+            raise RuntimeError(f"запись в {change.table} не выполнена")
+
+    def _row(self, table: str, column: str, value: str | int) -> tuple[str | int | None, ...]:
+        """A whole row as it is under the write lock."""
+        names = ", ".join(COLUMNS[table])
+        row = self._db.execute(f"SELECT {names} FROM {table} WHERE {column} = ?", (value,)).fetchone()
+        if row is None:
+            raise LookupError(f"нет записи в {table}")
+        return tuple(row)
+
+    def _next(self, table: str) -> int:
+        """The number of a new row. Nothing is ever deleted, and the write lock keeps others out."""
+        return self._db.execute(f"SELECT coalesce(max(id), 0) + 1 FROM {table}").fetchone()[0]
+
+    def _mark(self, token: str, state: State | None, phase: Phase | None) -> None:
+        self.recent[token] = replace(self.recent[token], state=state, phase=phase)
 
     @contextlib.contextmanager
-    def _transaction(self, mode: str = "IMMEDIATE", pending: str | None = None,
-                     undone: State | None = None) -> Iterator[None]:
+    def _transaction(self, mode: str = "IMMEDIATE", pending: list[str] | None = None) -> Iterator[None]:
         """IMMEDIATE for writing. DEFERRED for reading: every read inside sees the same state of the database.
 
         Either way the whole database is checked first, in the same transaction, so nothing can change in between.
-        pending is the operation whose intent or change is committed. Its state is unknown from just before COMMIT, not
-        only after an error: whatever happens then, even Ctrl+C, cannot pass for an answer. undone is its state after a
-        ROLLBACK that has worked: None if only the fence can tell.
+        pending are the operations whose fate depends on this COMMIT; more may be added inside. They are unknown from
+        just before COMMIT, not only after an error: whatever happens then, even Ctrl+C, cannot pass for an answer.
         """
         if self._db.in_transaction:
             # A failed ROLLBACK. On Linux even looking at the file now would drop the lock of that transaction
             raise OpenOperation("прежняя запись не завершена. Закройте ATM и запустите его снова")
         self._check_files()
+        self._pending, sent = [] if pending is None else pending, False
         self._db.execute(f"BEGIN {mode}")
         try:
             check_database(self._db)
+            self._written, before = [], self._db.total_changes
             yield
-            if pending:
-                self.recent[pending] = replace(self.recent[pending], state=None)
+            if self._db.total_changes - before != len(self._written):
+                raise RuntimeError("записано не то число строк, которое было объявлено")
+            for token in self._pending:
+                self._mark(token, None, self.recent[token].phase if self.recent[token].phase is Phase.REQUESTED
+                           else Phase.COMMITTING)
+            sent = True
             self._db.execute("COMMIT")
         except BaseException:
             if self._db.in_transaction:
                 self._db.execute("ROLLBACK")
-                if pending in self.recent:
-                    self.recent[pending] = replace(self.recent[pending], state=undone)
+                sent = self._db.in_transaction  # it has worked, so whatever was sent is undone
+            if not sent and not self._db.in_transaction:
+                self._undone()
             raise
+        finally:
+            self._pending = []
+
+    def _undone(self) -> None:
+        """The transaction is over and nothing of it is in the database."""
+        first, *added = self._pending or [None]
+        for token in added:  # an outcome that would have been recorded with the start of its simulation
+            self.recent.pop(token, None)
+        # An intent that was only requested stays unknown until the fence has looked
+        if first in self.recent and self.recent[first].phase in (Phase.STARTED, Phase.COMMITTING):
+            self._mark(first, State.INTENT, Phase.UNDONE)
 
     # Operations
 
@@ -1049,10 +1282,11 @@ class Store:
         If its COMMIT fails, nobody knows whether the intent is there, and the change is not even tried.
         check refuses a request that cannot succeed, and returns the task if the request is about an existing one.
         """
-        operation = Operation(secrets.token_hex(16), kind, clean(subject), State.INTENT, project_id, task_id,
-                              sent=False)
+        operation = Operation(secrets.token_hex(16), kind, clean(subject), None, project_id, task_id,
+                              phase=Phase.REQUESTED)
+        pending: list[str] = []
         try:
-            with self._transaction(pending=operation.token):
+            with self._transaction(pending=pending):
                 task = check()
                 if task:
                     operation = replace(operation, subject=clean(task.title), project_id=task.project_id)
@@ -1061,66 +1295,69 @@ class Store:
                     raise OpenOperation("есть незавершённая операция"
                                         + (f" {found['token'][:8]} («{found['subject']}»)" if found else "")
                                         + ". Пока она не разобрана, ничего нельзя менять")
-                self._add_intent(operation)
-                self.recent[operation.token] = operation
-            self.recent[operation.token] = operation  # COMMIT has returned, so the intent is there
+                self._request(operation)
+            self._mark(operation.token, State.INTENT, Phase.RECORDED)  # COMMIT has returned, so the intent is there
         except BaseException as error:
             self._settle_after(error, operation.token)
             raise
-        return operation
+        return self.recent[operation.token]
 
-    def _add_intent(self, operation: Operation) -> None:
-        row = operation.kind.value, operation.subject, operation.project_id, operation.task_id
-        self._write(operation.token, ("intent", *row), "INSERT INTO operations(token, state, kind, subject, project_id,"
-                    " task_id) VALUES(?, 'intent', ?, ?, ?, ?)", (operation.token, *row))
+    def _request(self, operation: Operation) -> None:
+        """Write an intent. Until COMMIT has returned nobody knows whether it is recorded."""
+        self.recent[operation.token] = operation
+        self._pending.append(operation.token)
+        self._write(operation.token, Change("operations", None, (
+            self._next("operations"), operation.token, operation.kind.value, operation.subject, State.INTENT.value,
+            operation.project_id, operation.task_id, None, 0)))
 
-    def _end(self, operation: Operation, state: State, acknowledged: int = 0) -> int:
-        """Give the operation its final state, or mark a final one as seen. Returns how many rows that was."""
-        links = operation.project_id, operation.task_id, operation.event_id
-        return self._write(
-            operation.token, ("end", state.value, acknowledged, *links),
-            "UPDATE operations SET state = ?, acknowledged = ?, project_id = ?, task_id = ?, event_id = ?"
-            " WHERE token = ? AND state = ?",
-            (state.value, acknowledged, *links, operation.token, state.value if acknowledged else "intent")).rowcount
+    def _end(self, operation: Operation, state: State) -> None:
+        """Give an open operation its final state and its links."""
+        before = self._row("operations", "token", operation.token)
+        number, token, kind, subject, old, *_, seen = before
+        if old != State.INTENT.value:
+            raise OpenOperation(f"операция {token[:8]} уже закрыта")
+        self._write(token, Change("operations", before, (number, token, kind, subject, state.value, operation.project_id,
+                                                         operation.task_id, operation.event_id, seen)))
 
     def _apply(self, operation: Operation, change: Callable[[], tuple[T, Operation]]) -> T:
         """The second transaction: the change itself, only if the intent is still open.
 
         The returned record is read before COMMIT, and nothing is read after it.
         """
-        token, outcome = operation.token, None
+        token, outcome, pending = operation.token, None, [operation.token]
         self._outcome = None  # one attempt: after an error only the fence may touch the operation
         try:
-            with self._transaction(pending=token, undone=State.INTENT):
+            with self._transaction(pending=pending):
                 if not self._db.execute("SELECT 1 FROM operations WHERE token = ? AND state = 'intent'",
                                         (token,)).fetchone():
                     raise OpenOperation("операцию закрыло другое окно ATM")
                 record, done = change()
-                if self._end(done, State.APPLIED) != 1:
-                    raise RuntimeError("операция не отмечена выполненной")
+                self._end(done, State.APPLIED)
                 if operation.kind is Kind.START:
-                    outcome = Operation(secrets.token_hex(16), Kind.OUTCOME, operation.subject, State.INTENT,
-                                        done.project_id, done.task_id)
-                    self._add_intent(outcome)
-                    self.recent[outcome.token] = outcome
-                self.recent[token] = replace(self.recent[token], sent=True)
-            self.recent[token] = replace(done, state=State.APPLIED, sent=True)
-            self._outcome = outcome and outcome.token
+                    outcome = Operation(secrets.token_hex(16), Kind.OUTCOME, operation.subject, None,
+                                        done.project_id, done.task_id, phase=Phase.REQUESTED)
+                    self._request(outcome)
+                if tuple((each.table, each.before is None) for each in self._written) != WRITES[operation.kind]:
+                    raise RuntimeError("записаны не те строки, из которых состоит эта операция")
+            self.recent[token] = replace(done, state=State.APPLIED, phase=None)
+            if outcome:
+                self._mark(outcome.token, State.INTENT, Phase.RECORDED)
+                self._outcome = outcome.token
             if done.event_id:
                 self._own.add(done.event_id)
         except BaseException as error:
-            self._settle_after(error, token, outcome and outcome.token)
+            self._settle_after(error, *pending)
             raise
         return record
 
-    def _settle_after(self, error: BaseException, *tokens: str | None) -> None:
+    def _settle_after(self, error: BaseException, *tokens: str) -> None:
         """One attempt right after an error. If it fails too, the operation stays open until settle() succeeds."""
         try:
             self.settle(tokens)
         except Exception as problem:
-            error.add_note(f"Операция не разобрана: {problem}")
+            error.add_note(f"Операция не разобрана: {message(problem)}")
 
-    def settle(self, tokens: tuple[str | None, ...] | None = None) -> None:
+    def settle(self, tokens: tuple[str, ...] | None = None) -> None:
         """The fence, for the operations of this window: find out how they ended, and close those that did not.
 
         Whoever gets the write lock first decides. Repeating it changes nothing.
@@ -1129,7 +1366,7 @@ class Store:
                    if not each.settled and (tokens is None or each.token in tokens)]
         if not waiting:
             return
-        found = {}
+        found, missing = {}, set()
         with self._transaction():
             for each in waiting:
                 now_there = self._find(each.token)
@@ -1137,8 +1374,14 @@ class Store:
                     self._end(now_there, State.ABANDONED)
                     now_there = replace(now_there, state=State.ABANDONED)
                 # Without a record the first transaction was never committed, so the second one never began
-                found[each.token] = now_there or replace(each, state=State.ABANDONED)
+                found[each.token] = now_there or replace(each, state=State.ABANDONED, phase=None)
+                if now_there is None:
+                    missing.add(each.token)
         self.recent.update(found)
+        self._unrecorded |= missing
+        for token in missing:
+            if found[token].kind is Kind.OUTCOME:  # its start was not saved, so there is no outcome to tell about
+                del self.recent[token]
         self._own.update(each.event_id for each in found.values() if each.event_id)
         if self._outcome in found:  # the simulation itself was interrupted before its outcome was tried
             self._outcome = None
@@ -1149,33 +1392,47 @@ class Store:
 
     def adopt(self, operation: Operation) -> None:
         """Take over an operation that another window or an earlier run has left open. settle() then closes it."""
-        self.recent.setdefault(operation.token, replace(operation, state=None))
+        self.recent.setdefault(operation.token, replace(operation, state=None, phase=None))
 
     def forget_settled(self) -> None:
         self.recent = {token: each for token, each in self.recent.items() if not each.settled}
 
-    def acknowledge(self, tokens: list[str]) -> None:
-        """The user has seen how these ended. Until this is saved, they are shown again.
+    def presenter(self, surface: Surface) -> Presenter:
+        """The only way to mark results as seen. It is given out once, to the window that shows them."""
+        if self._presented:
+            raise RuntimeError("показ итогов уже поручен окну ATM")
+        self._presented = True
+        return Presenter(self, surface)
 
-        Only final results can be acknowledged, and one that is not refuses them all: nothing is changed then, neither
-        in the database nor in what this window knows. Doing it twice is harmless.
+    def _mark_seen(self, shown: tuple[Operation, ...]) -> None:
+        """For the Presenter alone: it has shown these results. Until this is saved, they are shown again.
+
+        What was shown is not believed: each operation must be final in the database, and the same in everything. One
+        that is not refuses them all, and then nothing changes, neither there nor in what this window knows. Doing it
+        twice is harmless.
         """
-        for token in tokens:
-            mine = self.recent.get(token)
-            if token == self._outcome or mine and not mine.settled:
-                raise OpenOperation(f"операция {token[:8]} ещё не разобрана, её нельзя отметить просмотренной")
+        def refuse(each: Operation) -> None:
+            raise OpenOperation(f"операцию {each.token[:8]} нельзя отметить просмотренной: она не разобрана или "
+                                "показана не так, как записана")
+
+        for each in shown:
+            mine = self.recent.get(each.token)
+            if not each.settled or each.token == self._outcome or mine and mine != each:
+                refuse(each)
         with self._transaction():
-            for token in tokens:
-                mine, stored = self.recent.get(token), self._find(token)
+            for each in shown:
+                stored = self._find(each.token)
                 if stored is None:
-                    if mine is None:
-                        raise LookupError(f"нет операции {token[:8]}")
-                    continue  # it was never recorded, and settle() has made sure of that
-                if not stored.settled or mine and mine.state is not stored.state:
-                    raise OpenOperation(f"операция {token[:8]} ещё не разобрана, её нельзя отметить просмотренной")
-                self._end(stored, stored.state, 1)
-        for token in tokens:
-            self.recent.pop(token, None)
+                    if each.token in self._unrecorded and each.state is State.ABANDONED:
+                        continue  # settle() has made sure of it, so there is nothing to mark
+                    raise LookupError(f"нет операции {each.token[:8]}")
+                if stored != each:
+                    refuse(each)
+                before = self._row("operations", "token", each.token)
+                if not before[-1]:
+                    self._write(each.token, Change("operations", before, (*before[:-1], 1)))
+        for each in shown:
+            self.recent.pop(each.token, None)
 
     def notice(self, text: str) -> Path:
         """Save a message next to the database when the window cannot show it."""
@@ -1196,10 +1453,9 @@ class Store:
 
         def change() -> tuple[Project, Operation]:
             check()
-            new = self._write(operation.token, ("project", name),
-                              "INSERT INTO projects(name, created_at) VALUES(?, ?)", (name, now())).lastrowid
-            return (Project(**self._db.execute("SELECT * FROM projects WHERE id = ?", (new,)).fetchone()),
-                    replace(operation, project_id=new))
+            new = self._next("projects"), name, now()
+            self._write(operation.token, Change("projects", None, new))
+            return Project(*new), replace(operation, project_id=new[0])
 
         return self._apply(operation, change)
 
@@ -1222,12 +1478,9 @@ class Store:
 
         def change() -> tuple[Task, Operation]:
             check()
-            moment = now()
-            new = self._write(
-                operation.token, ("task", project_id, title, description),
-                "INSERT INTO tasks(project_id, title, description, status, created_at, updated_at)"
-                " VALUES(?, ?, ?, ?, ?, ?)",
-                (project_id, title, description, Status.CREATED.value, moment, moment)).lastrowid
+            new, moment = self._next("tasks"), now()
+            self._write(operation.token, Change("tasks", None, (
+                new, project_id, title, description, None, Status.CREATED.value, None, None, moment, moment)))
             event = self._add_event(operation.token, new, moment, None, Status.CREATED, "Задача создана")
             return self.task(new), replace(operation, task_id=new, event_id=event, result=Status.CREATED)
 
@@ -1237,8 +1490,14 @@ class Store:
                error: str | None = None) -> Task:
         """Move a task to another status and record the event. The current status is read inside the transaction.
 
-        The outcome of a simulation uses the operation that was recorded together with its start.
+        The outcome of a simulation uses the operation that was recorded together with its start. Each status has its
+        own field: an assignment names the simulator, a completed task has a result and a failed one an error.
         """
+        needed = {Status.ASSIGNED: "assignee", Status.COMPLETED: "result", Status.FAILED: "error"}.get(to)
+        given = {"assignee": assignee, "result": result, "error": error}
+        if [name for name, value in given.items() if value is not None] != ([needed] if needed else []):
+            raise ValueError(f"для состояния {to.value} переданы не те поля")
+
         def check() -> Task:
             task = self.task(task_id)
             if to not in TRANSITIONS[task.status]:
@@ -1251,10 +1510,10 @@ class Store:
 
         def change() -> tuple[Task, Operation]:
             current, moment = check().status, now()
-            self._write(
-                operation.token, ("status", task_id, current.value, to.value),
-                "UPDATE tasks SET status = ?, assignee = coalesce(?, assignee), result = ?, error = ?, updated_at = ?"
-                " WHERE id = ?", (to.value, assignee, result, error, moment, task_id))
+            before = self._row("tasks", "id", task_id)
+            number, project, title, description, old_assignee, _, _, _, created, _ = before
+            self._write(operation.token, Change("tasks", before, (
+                number, project, title, description, assignee or old_assignee, to.value, result, error, created, moment)))
             event = self._add_event(operation.token, task_id, moment, current, to, note)
             return self.task(task_id), replace(operation, event_id=event, result=to)
 
@@ -1272,10 +1531,10 @@ class Store:
         return self._intend(kind or Kind.OUTCOME, "", allowed, None, task_id)
 
     def _add_event(self, token: str, task_id: int, at: str, before: Status | None, after: Status, note: str) -> int:
-        old, new = before.value if before else None, after.value
-        return self._write(token, ("event", task_id, old, new),
-                           "INSERT INTO events(task_id, at, from_status, to_status, note) VALUES(?, ?, ?, ?, ?)",
-                           (task_id, at, old, new, note)).lastrowid
+        number = self._next("events")
+        self._write(token, Change("events", None, (number, task_id, at, before.value if before else None, after.value,
+                                                   note)))
+        return number
 
     def _last_event(self) -> int:
         return self._db.execute("SELECT coalesce(max(id), 0) FROM events").fetchone()[0]

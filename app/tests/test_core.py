@@ -276,14 +276,19 @@ class DatabaseTest(CoreCase):
                 self.store._db.execute(sql)
 
     def test_database_refuses_an_unmarked_or_missing_result(self):
-        for result in (None, "real work"):
+        for result, error in ((None, ValueError), ("real work", sqlite3.IntegrityError)):
             with self.subTest(result=result):
                 task = self.new_task(str(result))
                 self.service.assign(task)
                 self.store.change(task, Status.RUNNING, "test")
-                with self.assertRaises(sqlite3.IntegrityError):
+                if result is None:  # the store refuses it first, so the database is asked directly
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, "CHECK"):
+                        self.raw("BEGIN", "DROP TRIGGER tasks_update_authorized", "DROP TRIGGER tasks_update_row",
+                                 "UPDATE tasks SET status = 'completed' WHERE status = 'running'")
+                with self.assertRaises(error):
                     self.store.change(task, Status.COMPLETED, "test", result=result)
                 self.assertIs(self.store.task(task).status, Status.RUNNING)
+                self.store.settle()
 
     def test_foreign_files_are_refused_and_not_changed(self):
         text, foreign = self.path.with_name("text.db"), self.path.with_name("foreign.db")
@@ -300,7 +305,7 @@ class DatabaseTest(CoreCase):
                 self.assertEqual(path.read_bytes(), before)
 
     def test_changed_databases_are_refused(self):
-        for name, statement in (("version", "PRAGMA user_version = 3"), ("schema", "DROP TRIGGER events_no_delete"),
+        for name, statement in (("version", "PRAGMA user_version = 4"), ("schema", "DROP TRIGGER events_no_delete"),
                                 ("schema of operations", "DROP TRIGGER events_insert_authorized"),
                                 ("index", "DROP INDEX operations_one_intent"),
                                 ("history", "UPDATE tasks SET status = 'assigned', assignee = 'x'")):
@@ -690,8 +695,9 @@ class FileCase(CoreCase):
                 "db.execute('PRAGMA cache_size = 2')\n"
                 "db.execute('PRAGMA journal_mode = ' + sys.argv[2])\n"
                 "db.execute('BEGIN IMMEDIATE')\n"
-                "db.execute('PRAGMA user_version = 2')\n"  # puts page 1 in the journal, as every real COMMIT does
+                "db.execute('PRAGMA user_version = 3')\n"  # puts page 1 in the journal, as every real COMMIT does
                 "db.create_function('atm_writer', -1, lambda *row: token)\n"
+                "db.create_function('atm_row', -1, lambda *row: 1)\n"
                 "for i in range(400):\n"
                 "    token, name = f'{i:032x}', f'{i}' + 'y' * 900\n"
                 "    db.execute('INSERT INTO operations(token, kind, subject, state) VALUES(?, ?, ?, ?)',\n"
@@ -870,7 +876,7 @@ class OpeningTest(FileCase):
         cases = {
             "foreign database": self.foreign(),
             "ATM's tables and version without its mark": self.foreign("PRAGMA user_version = 1", *SCHEMA_V1),
-            "version 0": patched(60, bytes(4)), "version 3": patched(60, bytes([0, 0, 0, 3])),
+            "version 0": patched(60, bytes(4)), "version 4": patched(60, bytes([0, 0, 0, 4])),
             "huge version": patched(60, b"\xff" * 4),
             "short": good[:99], "one byte": b"S", "wrong beginning": patched(0, b"sqlite"),
             "text": b"not a database " * 1000, "page size 0": patched(16, bytes(2)),

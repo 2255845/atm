@@ -42,6 +42,15 @@ class State(Enum):
     ABANDONED = "abandoned"
 
 
+class Phase(Enum):
+    """How far a window has come with its own operation. The database does not know it, and it ends with the window."""
+    REQUESTED = "requested"  # COMMIT of the intent was sent. Whether it is recorded is unknown; the change is not begun
+    RECORDED = "recorded"  # the intent is recorded, and no statement of the change was issued
+    STARTED = "started"  # a statement of the change was issued. Not committed, and not proved to be undone
+    COMMITTING = "committing"  # COMMIT of the change was sent, so it may be saved
+    UNDONE = "undone"  # the change is certainly not there, but the intent is still open
+
+
 # The only statuses that an applied operation can have given to its task
 RESULTS: dict[Kind, frozenset[Status]] = {
     Kind.PROJECT: frozenset(),
@@ -94,17 +103,24 @@ class Operation:
     token: str
     kind: Kind
     subject: str
-    state: State | None  # None: this window has sent a COMMIT and does not know how it ended
+    state: State | None  # None: a COMMIT was sent, and this window does not know how it ended
     project_id: int | None = None
     task_id: int | None = None
     event_id: int | None = None
     result: Status | None = None  # what an applied operation has made of the task
-    # Known only to the window that made it. False: the change itself was never sent, whatever became of the intent
-    sent: bool = True
+    phase: Phase | None = None  # None: read from the database, or final
 
     @property
     def settled(self) -> bool:
         return self.state in (State.APPLIED, State.ABANDONED)
+
+
+@dataclass(frozen=True)
+class Change:
+    """One row that is about to be written, with every column. before is None for a new row."""
+    table: str
+    before: tuple[str | int | None, ...] | None
+    after: tuple[str | int | None, ...]
 
 
 @dataclass(frozen=True)
