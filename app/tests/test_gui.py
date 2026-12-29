@@ -18,7 +18,7 @@ except ImportError:
 
 from atm_app import gui
 from atm_app import store as storage
-from atm_app.presenter import DisplayError
+from atm_app.presenter import DisplayError, Presenter
 from atm_app.model import SIMULATED, Kind, State, Status
 from atm_app.service import Service
 from atm_app.simulator import ClaudeSimulator
@@ -995,8 +995,10 @@ class UncertainTest(ActionCase):
         root.update()
         self.check_results(names)
         self.assertEqual(self.flags(), [("applied", 0)] * 5 + [("intent", 0)])
+        self.assertTrue(self.app.locked)
         root.deiconify()
         root.update()
+        self.assertFalse(self.app.locked)
         self.check_results(names)
         self.assertEqual(self.flags(), [("applied", 1)] * 5 + [("intent", 0)])
 
@@ -1143,10 +1145,18 @@ class UncertainTest(ActionCase):
     def test_refusal_takes_the_place_of_the_report(self):
         """A6. The text on the screen is another one now, so the old receipt is worth nothing."""
         self.leave_results()
-        with mock.patch.object(storage.Store, "_mark_seen", side_effect=sqlite3.OperationalError("busy")):
+        shown, show = [], Presenter.show
+
+        def remember(presenter, report):
+            shown.append(show(presenter, report))
+            return shown[-1]
+
+        with mock.patch.object(storage.Store, "_mark_seen", side_effect=sqlite3.OperationalError("busy")), \
+                mock.patch.object(Presenter, "show", remember):
             self.start()
             self.assertFalse(self.app.locked)  # the report is complete, only the marking has failed
-        old = self.app.receipt
+        old = shown[-1]
+        self.assertIsNotNone(old)
         self.app.create_project()  # refused: there is an open operation
         self.assertIn("ничего не сделано", self.feedback())
         self.assertRaises(DisplayError, self.app.presenter.acknowledge, old)
@@ -1160,7 +1170,7 @@ class UncertainTest(ActionCase):
         root.withdraw()
         self.app = gui.App(root, Service(Store(self.path)), self.path)
         root.update()
-        self.assertFalse(self.app.locked)
+        self.assertTrue(self.app.locked)  # R1-02: until its report has been on the visible screen
         put = gui.App.put
         with mock.patch.object(gui.App, "put", staticmethod(lambda widget, text: put(widget, text[:40]))):
             root.deiconify()

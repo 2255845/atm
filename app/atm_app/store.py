@@ -181,6 +181,8 @@ ROWS = tuple(f"""CREATE TRIGGER {table}_{action.lower()}_row AFTER {action} ON {
 SCHEMA_V2 = SCHEMA_V1 + OPERATIONS
 SCHEMA = SCHEMA_V2 + ROWS
 SCHEMAS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA}
+# The field of a task that a status brings with it. It is written once, together with that status
+FIELDS = {Status.ASSIGNED: "assignee", Status.COMPLETED: "result", Status.FAILED: "error"}
 # What each kind of operation writes when it is applied: table, and whether the row is new
 WRITES = {kind: (("tasks", False), ("events", True), ("operations", False)) for kind in Kind} | {
     Kind.PROJECT: (("projects", True), ("operations", False)),
@@ -194,6 +196,14 @@ def now() -> str:
 
 class DamagedDatabase(ValueError):
     """The database is ATM's own, but ATM cannot have written what it contains. Nothing is repaired."""
+
+
+class NoBaseline(DamagedDatabase):
+    """Version 2 without the record that its operations are checked against. It is refused without any question."""
+
+
+class NameTaken(ValueError):
+    """Somebody else's file has the name, so ATM has certainly not created one there."""
 
 
 class NeedsRecovery(Exception):
@@ -234,15 +244,22 @@ class Copy(Enum):
     UNREADABLE = "не читается"
 
 
+class Publication(Enum):
+    """Whether the backup got its name. Apart from that, Copy tells what can be read there now."""
+    CONFIRMED = "confirmed"
+    UNCERTAIN = "uncertain"  # interrupted meanwhile: something has the name, or it could not be looked up
+
+
 @dataclass(frozen=True)
 class Migration:
-    """What became of a migration, from the moment when a backup file exists. Its path is never left out."""
+    """What became of a migration, from the moment when a backup file may exist. Its path is never left out."""
     outcome: Outcome
     backup: Path
     verified: bool  # the backup had passed its check before the change was begun
     copy: Copy
     problems: tuple[str, ...] = ()
     counts: tuple[int, ...] = ()  # projects, tasks and events, only after a success
+    publication: Publication = Publication.CONFIRMED
 
 
 # Where a database may be
@@ -497,8 +514,8 @@ def publish(path: Path, image: bytes) -> None:
         try:
             os.link(temporary, path)
         except FileExistsError:
-            raise ValueError(f"файл {path} только что создала другая программа или другое окно ATM. "
-                             "ATM его не изменил. Проверьте, что это за файл, и запустите ATM ещё раз") from None
+            raise NameTaken(f"файл {path} только что создала другая программа или другое окно ATM. "
+                            "ATM его не изменил. Проверьте, что это за файл, и запустите ATM ещё раз") from None
         except OSError as error:
             raise ValueError(f"не удалось создать {path}: на этом диске не работают жёсткие ссылки: {error}") from error
     finally:
@@ -583,6 +600,34 @@ def recover_database(path: Path) -> Recovered:
     """Let SQLite recover a private copy and save the result as a new file. The original files are only read."""
     path = path.resolve()
     check_place(path.parent)
+    image, counts = recover_copy(path)
+    result = path.with_name(f"{path.stem}-restored-{datetime.now():%Y%m%d-%H%M%S}.db")
+    publish(result, image)
+    return Recovered(result, *counts)
+
+
+def needs_recovery(path: Path, header: bytes, names: list[str]) -> NeedsRecovery:
+    """The error that lets the window offer a recovery, or a refusal if there must be no such offer.
+
+    A version 2 database is offered nothing until its baseline has been checked. With files next to it, that is only
+    possible on a private copy, exactly as the recovery itself would do it. If this fails for any reason, nothing is
+    known about the baseline. The other versions are refused here only if their copy turns out to be such a database.
+    """
+    try:
+        recover_copy(path)
+    except NoBaseline:
+        raise
+    except Exception as error:
+        if number(header, 60) == 2:
+            raise ValueError(
+                f"базу версии 2 нельзя безопасно проверить: {message(error)}. ATM ничего не изменил и не предлагает "
+                "ни восстановление, ни обновление. Сохраните базу и все файлы рядом с ней, не удаляйте и не "
+                "переименовывайте их") from error
+    return NeedsRecovery(names)
+
+
+def recover_copy(path: Path) -> tuple[bytes, list[int]]:
+    """The database as SQLite recovers it, and the numbers of its records. All of it happens in a temporary folder."""
     files = read_all(path)
     header = files[""][:HEADER]
     identify(header, path)
@@ -611,9 +656,7 @@ def recover_database(path: Path) -> Recovered:
     if is_wal(image) or not (after >= before if is_wal(header) else before - 1 <= after <= before):
         raise ValueError(f"файл рядом с базой, вероятно, относится к другой базе: счётчик изменений был {before}, "
                          f"а стал {after}")
-    result = path.with_name(f"{path.stem}-restored-{datetime.now():%Y%m%d-%H%M%S}.db")
-    publish(result, image)
-    return Recovered(result, *counts)
+    return image, counts
 
 
 def count_records(db: sqlite3.Connection) -> list[int]:
@@ -665,8 +708,8 @@ def look_at_copy(backup: Path, image: bytes) -> Copy:
 def migrate_database(path: Path) -> Migration:
     """Bring an older database to this version, after saving a verified copy. Old rows are not touched.
 
-    An exception means that nothing was changed and no copy exists. As soon as there is one, whatever happens ends in
-    a Migration that names it. The answer is read from the files, never from the errors, and never depends on the
+    An exception means that nothing was changed and no copy exists. As soon as there may be one, whatever happens ends
+    in a Migration that names it. The answer is read from the files, never from the errors, and never depends on the
     connection that made the change.
     """
     path = path.resolve()
@@ -675,7 +718,7 @@ def migrate_database(path: Path) -> Migration:
     try:
         with recognized(path) as (file, header, names):
             if names or is_wal(header):
-                raise NeedsRecovery(names)
+                raise needs_recovery(path, header, names)
             if number(header, 60) == SCHEMA_VERSION:
                 raise ValueError(f"база уже новой версии: {path}")
             attempt.run(file, header)
@@ -693,7 +736,8 @@ class Attempt:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.image = b""
-        self.backup: Path | None = None
+        self.backup: Path | None = None  # from just before its file gets this name, unless that has certainly failed
+        self.publication = Publication.UNCERTAIN
         self.verified = False
         self.sent = False  # the change may have reached the file
         self.problems: list[str] = []
@@ -712,7 +756,7 @@ class Attempt:
         # A proved new version without its copy is not a success: the user was promised both
         outcome = (Outcome.UNKNOWN if self.outcome is Outcome.SUCCESS and copy is not Copy.EQUAL else self.outcome)
         return Migration(outcome, self.backup, self.verified, copy, tuple(self.problems),
-                         self.counts if outcome is Outcome.SUCCESS else ())
+                         self.counts if outcome is Outcome.SUCCESS else (), self.publication)
 
     def run(self, file: BinaryIO, header: bytes) -> None:
         """The write lock is held from before the copy until the end, so no ATM window can change anything in between.
@@ -745,13 +789,19 @@ class Attempt:
         backup = self.path.with_name(f"{self.path.stem}-v{version}-backup-{datetime.now():%Y%m%d-%H%M%S}-"
                                      f"{secrets.token_hex(4)}.db")
         folder = os.stat(self.path.parent)
+        self.backup = backup  # already now: an interruption at any later place must not lose the path
         try:
             publish(backup, self.image)
-        except BaseException:
-            if look_at_copy(backup, self.image) is Copy.EQUAL:  # interrupted right after the file got its name
-                self.backup = backup
+        except NameTaken:
+            self.backup = None
             raise
-        self.backup = backup
+        except BaseException:
+            if not exists(backup):  # an error of looking leaves it uncertain
+                self.backup = None
+            elif look_at_copy(backup, self.image) is Copy.EQUAL:
+                self.publication = Publication.CONFIRMED  # nobody else can have written this under a random name
+            raise
+        self.publication = Publication.CONFIRMED
         try:
             verify_backup(backup, folder)
             if look_at_copy(backup, self.image) is not Copy.EQUAL:
@@ -764,11 +814,9 @@ class Attempt:
         try:
             if not is_unchanged(self.path, file, header, self.image):
                 raise ValueError("база изменилась во время копирования")
-            counts = count_records(db)
             upgrade(db, number(header, 60))
             check_database(db)
-            if count_records(db) != counts:
-                raise ValueError("число записей изменилось")
+            check_unchanged_rows(self.image, db)
             self.sent = True
             db.execute("COMMIT")
         except BaseException as error:
@@ -801,43 +849,140 @@ def is_unchanged(path: Path, file: BinaryIO, header: bytes, image: bytes) -> boo
 def check_migrated(path: Path, file: BinaryIO, image: bytes, report: Callable[[Exception], None]) -> tuple[int, ...]:
     """Prove that the original file is now a complete new version which still holds every old record.
 
-    Another window may already have added new ones, so only the old ones are compared. An operation that was open may
-    have been settled since, and a final one may have been marked as seen. Returns the numbers of the old records.
-    An error of closing is only reported: it does not change what was read.
+    Another window may already have worked with it, so check_kept_rows allows what such a window can have done, and
+    nothing else. Returns the numbers of the old records. An error of closing is only reported: it does not change
+    what was read. It is too late to undo anything here, so a difference can only be told.
     """
     if not os.path.samestat(os.stat(path), os.fstat(file.fileno())):
         raise ValueError("файл базы заменён другим")
-    store = Store(path)
-    old = sqlite3.connect(":memory:")
+    store, old = Store(path), None
     try:
-        old.deserialize(image)
-        version = old.execute("PRAGMA user_version").fetchone()[0]
-        limits = highest(old)
-        baseline = "SELECT projects, tasks, events FROM baseline"
-        with store._transaction("DEFERRED"):
-            expected = limits if version < 2 else [*old.execute(baseline).fetchone()]
-            if [*store._db.execute(baseline).fetchone()] != expected:
-                raise ValueError("граница перехода не совпадает с копией")
-            for table, fields, limit in zip(("projects", "tasks", "events"),
-                                            ("*", "id, project_id, title, description, created_at", "*"), limits):
-                query = f"SELECT {fields} FROM {table} WHERE id <= ? ORDER BY id"
-                now_there = [tuple(row) for row in store._db.execute(query, (limit,))]
-                if old.execute(query, (limit,)).fetchall() != now_there:
-                    raise ValueError(f"прежние записи в {table} отличаются от копии")
-            for row in old.execute("SELECT * FROM operations") if version > 1 else ():
-                now_there = store._db.execute("SELECT * FROM operations WHERE id = ?", (row[0],)).fetchone()
-                same = 4 if row[4] == State.INTENT.value else 8  # columns that cannot have changed since
-                if now_there is None or tuple(now_there)[:same] != row[:same]:
-                    raise ValueError("прежние записи в operations отличаются от копии")
+        old = open_image(image)
+        with store._transaction("DEFERRED"):  # this also checks the whole new database, with every operation
+            check_kept_rows(old, store._db)
         if not os.path.samestat(store._file, os.fstat(file.fileno())):
             raise ValueError("файл базы заменён другим")
         return tuple(count_records(old))
     finally:
         for each in (store, old):
             try:
-                each.close()
+                if each:
+                    each.close()
             except Exception as error:
                 report(error)
+
+
+# Comparing the old records with those of the new version, each row with every column
+
+Record = dict[str, str | int | None]
+
+
+def open_image(image: bytes) -> sqlite3.Connection:
+    """The database as it was before the change, in memory."""
+    db = sqlite3.connect(":memory:", isolation_level=None)
+    try:
+        db.row_factory, db.text_factory = sqlite3.Row, decode
+        db.deserialize(image)
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def tables(db: sqlite3.Connection) -> list[str]:
+    return [*COLUMNS, "baseline"] if db.execute("PRAGMA user_version").fetchone()[0] > 1 else ["projects", "tasks", "events"]
+
+
+def pairs(table: str, old: sqlite3.Connection, new: sqlite3.Connection, more: bool) -> list[tuple[Record, Record]]:
+    """Each old record with what has its number now. more: there may be later ones, with higher numbers."""
+    before = [dict(row) for row in old.execute(f"SELECT * FROM {table} ORDER BY id")]
+    after = [dict(row) for row in new.execute(f"SELECT * FROM {table} ORDER BY id")]
+    last = before[-1]["id"] if before else 0
+    after = [each for each in after if not more or each["id"] <= last]
+    if [each["id"] for each in before] != [each["id"] for each in after]:
+        raise ValueError(f"прежние записи в {table} отличаются от копии: одних не хватает или есть лишние")
+    return list(zip(before, after))
+
+
+def require(table: str, expected: Record, found: Record) -> None:
+    for name, value in expected.items():
+        if type(found[name]) is not type(value) or found[name] != value:
+            raise ValueError(f"прежние записи в {table} отличаются от копии: запись #{expected['id']}, поле {name}")
+
+
+def check_unchanged_rows(image: bytes, db: sqlite3.Connection) -> None:
+    """Before COMMIT nobody else can have written, so there is nothing to allow."""
+    old = open_image(image)
+    try:
+        for table in tables(old):
+            for was, found in pairs(table, old, db, False):
+                require(table, was, found)
+        check_baseline(old, db)
+    finally:
+        old.close()
+
+
+def check_baseline(old: sqlite3.Connection, new: sqlite3.Connection) -> None:
+    expected = read_baseline(old) if "baseline" in tables(old) else highest(old)
+    if read_baseline(new) != expected:
+        raise ValueError("граница перехода не совпадает с копией")
+
+
+def check_kept_rows(old: sqlite3.Connection, new: sqlite3.Connection) -> None:
+    """Every old record is there, and differs at most by steps that a window has taken since the change.
+
+    Projects, events and the baseline never change. A task and an operation may have gone on, see below. new has passed
+    check_database in this transaction. So every later event belongs to exactly one applied operation of the right
+    kind, and every link of an operation leads to the record that it has made.
+    """
+    limits = dict(zip(("project_id", "task_id", "event_id"), highest(old)))
+    later: dict[int, list[Event]] = {}
+    for row in new.execute("SELECT * FROM events WHERE id > ? ORDER BY id", (limits["event_id"],)):
+        later.setdefault(row["task_id"], []).append(read_event(row))
+    for table in tables(old):
+        for was, found in pairs(table, old, new, True):
+            if table == "tasks":
+                was = advance_task(was, found, later.get(was["id"], []))
+            elif table == "operations":
+                was = advance_operation(was, found, limits)
+            require(table, was, found)
+    check_baseline(old, new)
+
+
+def advance_task(was: Record, found: Record, events: list[Event]) -> Record:
+    """The old task after these later events. Without events that is the old task itself, so a finished one is final.
+
+    The status and the time come from the events. An event does not repeat the name of the simulator, the result or the
+    error. Such a value is taken from the task as it is now, but only at the event that sets it, and only if there was
+    none. So it can neither be replaced nor removed.
+    """
+    task = dict(was)
+    for event in events:
+        if event.from_status is None or event.from_status.value != task["status"] or (
+                event.to_status not in TRANSITIONS[event.from_status]):
+            raise ValueError(f"прежние записи в tasks отличаются от копии: запись #{was['id']}, событие #{event.id}")
+        task.update(status=event.to_status.value, updated_at=event.at)
+        name = FIELDS.get(event.to_status)
+        if name and task[name] is None and found[name] is not None:
+            task[name] = found[name]
+    return task
+
+
+def advance_operation(was: Record, found: Record, limits: dict[str, int]) -> Record:
+    """The old operation after the only steps that exist: an open one ends once, and a final one is marked as seen.
+
+    A link that was there stays. One that was missing may only lead to a record made later, by this very operation.
+    """
+    operation = dict(was)
+    if was["state"] == State.INTENT.value and found["state"] in (State.APPLIED.value, State.ABANDONED.value):
+        operation["state"] = found["state"]
+        if found["state"] == State.APPLIED.value:
+            for name, last in limits.items():
+                if was[name] is None and isinstance(found[name], int) and found[name] > last:
+                    operation[name] = found[name]
+    if operation["state"] != State.INTENT.value and was["acknowledged"] == 0 and found["acknowledged"] == 1:
+        operation["acknowledged"] = 1
+    return operation
 
 
 # Checking the contents
@@ -1043,7 +1188,7 @@ def check_database(db: sqlite3.Connection) -> None:
         raise ValueError(f"неподдерживаемая версия базы ATM: {version}")
     found = {row[0] for row in db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")}
     if version == 2 and BASELINE not in found:
-        raise DamagedDatabase(NO_BASELINE)
+        raise NoBaseline(NO_BASELINE)
     if found != set(SCHEMAS[version]):
         raise DamagedDatabase("структура базы ATM изменена или неполна")
     projects = [read_project(row) for row in db.execute("SELECT * FROM projects ORDER BY id")]
@@ -1104,6 +1249,9 @@ def clean(text: str, limit: int = SUBJECT) -> str:
     return text if len(text) <= limit else f"{text[:limit - 1]}\N{HORIZONTAL ELLIPSIS}"
 
 
+STUCK = "прежняя запись не завершена. Закройте ATM и запустите его снова"
+
+
 class Store:
     def __init__(self, path: Path) -> None:
         """Open an existing ATM database, or raise without letting SQLite process it."""
@@ -1112,7 +1260,7 @@ class Store:
         self._folder = os.stat(path.parent)
         with recognized(path) as (file, header, names):
             if names or is_wal(header):
-                raise NeedsRecovery(names)
+                raise needs_recovery(path, header, names)
             if number(header, 60) != SCHEMA_VERSION:
                 if number(header, 60) == 2:
                     check_version_2(path, file, header)
@@ -1136,6 +1284,7 @@ class Store:
         self._pending: list[str] = []  # operations that depend on its COMMIT
         self._unrecorded: set[str] = set()  # settled, and certainly without a record in the database
         self._presented = False
+        self._inside = False  # a transaction of _transaction() is running, so uncommitted rows may be read
         # Our own descriptor is closed by now: on Linux closing it later would drop the locks of SQLite
         try:
             self._db.execute("PRAGMA foreign_keys = ON")
@@ -1239,10 +1388,11 @@ class Store:
         """
         if self._db.in_transaction:
             # A failed ROLLBACK. On Linux even looking at the file now would drop the lock of that transaction
-            raise OpenOperation("прежняя запись не завершена. Закройте ATM и запустите его снова")
+            raise OpenOperation(STUCK)
         self._check_files()
         self._pending, sent = [] if pending is None else pending, False
         self._db.execute(f"BEGIN {mode}")
+        self._inside = True
         try:
             check_database(self._db)
             self._written, before = [], self._db.total_changes
@@ -1262,7 +1412,16 @@ class Store:
                 self._undone()
             raise
         finally:
-            self._pending = []
+            self._pending, self._inside = [], False
+
+    @property
+    def stuck(self) -> bool:
+        """A ROLLBACK has failed, so this connection still shows what is not saved. Only a restart helps."""
+        return self._db.in_transaction and not self._inside
+
+    def _check_usable(self) -> None:
+        if self.stuck:
+            raise OpenOperation(STUCK)
 
     def _undone(self) -> None:
         """The transaction is over and nothing of it is in the database."""
@@ -1493,7 +1652,7 @@ class Store:
         The outcome of a simulation uses the operation that was recorded together with its start. Each status has its
         own field: an assignment names the simulator, a completed task has a result and a failed one an error.
         """
-        needed = {Status.ASSIGNED: "assignee", Status.COMPLETED: "result", Status.FAILED: "error"}.get(to)
+        needed = FIELDS.get(to)
         given = {"assignee": assignee, "result": result, "error": error}
         if [name for name, value in given.items() if value is not None] != ([needed] if needed else []):
             raise ValueError(f"для состояния {to.value} переданы не те поля")
@@ -1541,22 +1700,24 @@ class Store:
 
     # These read single records and check only those. The whole database is checked by snapshot() and before a write
 
+    def _read(self, sql: str, *values: int) -> list[sqlite3.Row]:
+        self._check_usable()
+        return self._db.execute(sql, values).fetchall()
+
     def task(self, task_id: int) -> Task:
-        row = self._db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        if row is None:
+        rows = self._read("SELECT * FROM tasks WHERE id = ?", task_id)
+        if not rows:
             raise LookupError(f"нет задачи {task_id}")
-        return read_task(row)
+        return read_task(rows[0])
 
     def projects(self) -> list[Project]:
-        return [read_project(row) for row in self._db.execute("SELECT * FROM projects ORDER BY id")]
+        return [read_project(row) for row in self._read("SELECT * FROM projects ORDER BY id")]
 
     def tasks(self, project_id: int) -> list[Task]:
-        return [read_task(row) for row in
-                self._db.execute("SELECT * FROM tasks WHERE project_id = ? ORDER BY id", (project_id,))]
+        return [read_task(row) for row in self._read("SELECT * FROM tasks WHERE project_id = ? ORDER BY id", project_id)]
 
     def events(self, task_id: int) -> list[Event]:
-        return [read_event(row) for row in
-                self._db.execute("SELECT * FROM events WHERE task_id = ? ORDER BY id", (task_id,))]
+        return [read_event(row) for row in self._read("SELECT * FROM events WHERE task_id = ? ORDER BY id", task_id)]
 
     def snapshot(self, project_id: int | None = None, task_id: int | None = None) -> Snapshot:
         """Everything the window shows, read in one transaction so that its parts always agree."""

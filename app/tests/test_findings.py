@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import traceback
 import unittest
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 from unittest import mock
 
@@ -239,10 +240,10 @@ class PresenterTest(OperationCase):
         """A2 and A3."""
         report = self.report(0, 1)
         self.refused(None)
-        self.refused(Receipt(report))  # nothing was shown at all
+        self.refused(Receipt(report, 1))  # nothing was shown at all
         first = self.presenter.show(report)
-        self.refused(Receipt(report))
-        self.refused(Receipt(self.report(0, 2)))
+        self.refused(Receipt(report, first.showing))
+        self.refused(Receipt(self.report(0, 2), first.showing))
         self.refused(copy.copy(first))
         second = self.presenter.show(self.report(2))
         self.refused(first)
@@ -291,12 +292,7 @@ class PresenterTest(OperationCase):
             with self.subTest(name), mock.patch.object(self.screen, name, side_effect=OSError("no window")):
                 self.assertRaises(OSError, self.presenter.show, report)
                 self.refused(receipt)
-        receipt = self.presenter.show(report)
-        self.screen.text += "\nПовтор отклонён"
-        self.refused(receipt)
-        self.screen.text = report.text
         self.screen.seen = False
-        self.refused(receipt)
         self.assertIsNone(self.presenter.show(report))
         self.screen.seen = True
         self.refused(receipt)
@@ -304,17 +300,120 @@ class PresenterTest(OperationCase):
         self.presenter.acknowledge(self.presenter.show(report))
         self.assertEqual(self.pending(), 0)
 
+    def spoil(self, name: str) -> tuple:
+        """Something happens to what is shown, and then everything is as it was."""
+        text, other = self.screen.text, Display()
+
+        def change():
+            self.screen.text = text[:40]
+
+        def hide():
+            self.screen.seen = False
+
+        def replace():
+            other.text = text
+            self.presenter._surface = other
+
+        def restore():
+            self.screen.text = text
+            self.screen.seen = True
+            self.presenter._surface = self.screen
+
+        return {"text": change, "hidden": hide, "surface": replace}[name], restore
+
+    def test_failed_check_is_final(self):
+        """R1-04: the attempt fails, everything comes back, and the receipt is still worth nothing."""
+        report = self.report(0, 1, 2)
+        for name in ("text", "hidden", "surface"):
+            with self.subTest(name):
+                receipt = self.presenter.show(report)
+                break_it, restore = self.spoil(name)
+                break_it()
+                self.refused(receipt)
+                restore()
+                self.assertEqual((self.screen.read(), self.screen.visible()), (report.text, True))
+                for _ in range(2):
+                    self.refused(receipt)
+                self.assertRaises(DisplayError, self.presenter.check, receipt)
+                self.assertEqual(self.pending(), 3)
+        self.presenter.acknowledge(self.presenter.show(report))
+        self.assertEqual(self.pending(), 0)
+
+    def test_interruption_between_two_attempts_is_noticed(self):
+        """R1-04: nobody has tried anything meanwhile. A surface can tell only what it has noticed itself."""
+        report = self.report(0, 1, 2)
+        for name in ("text", "hidden"):
+            with self.subTest(name):
+                receipt = self.presenter.show(report)
+                break_it, restore = self.spoil(name)
+                break_it(), restore()
+                self.refused(receipt)
+        self.presenter.acknowledge(self.presenter.show(report))
+
+    def test_error_while_checking_is_final(self):
+        """R1-04: at every question to the surface, and at the database. Ctrl+C as well."""
+        report = self.report(0, 1, 2)
+        for name in ("visible", "read", "changes"):
+            for error, told in ((OSError("no window"), DisplayError), (KeyboardInterrupt(), KeyboardInterrupt)):
+                with self.subTest(name, error=error):
+                    receipt = self.presenter.show(report)
+                    with mock.patch.object(self.screen, name, side_effect=error):
+                        self.refused(receipt, told)
+                    self.refused(receipt)
+        for error in (sqlite3.OperationalError("busy"), KeyboardInterrupt()):
+            with self.subTest("database", error=error):
+                receipt = self.presenter.show(report)
+                with mock.patch.object(self.store, "_mark_seen", side_effect=error):
+                    self.refused(receipt, type(error))
+                self.refused(receipt)
+        self.assertEqual(self.pending(), 3)
+        self.presenter.acknowledge(self.presenter.show(report))
+        self.assertEqual(self.pending(), 0)
+
+    def test_receipt_cannot_be_bound_to_another_operation(self):
+        """R1-03: two results whose texts are equal, because the short codes are."""
+        with mock.patch.object(storage.secrets, "token_hex", side_effect=["a" * 31 + "1", "a" * 31 + "2"]):
+            self.store.create_project("А"), self.store.create_project("Б")
+        first, second = self.store.snapshot().operations[-2:]
+        one, two = (Report((Line("операция aaaaaaaa", (each,)),)) for each in (first, second))
+        self.assertEqual((one.text, one.results, two.results), (two.text, (first,), (second,)))
+        receipt = self.presenter.show(one)
+        for change in (lambda: setattr(receipt, "report", two), lambda: setattr(receipt, "showing", 7),
+                       lambda: setattr(receipt.report, "lines", two.lines),
+                       lambda: setattr(receipt.report.lines[0], "operations", (second,)),
+                       lambda: setattr(second, "token", first.token), lambda: delattr(receipt, "report")):
+            self.assertRaises(FrozenInstanceError, change)
+        self.refused(Receipt(two, receipt.showing))
+        self.refused(storage.replace(receipt, report=two))
+        self.presenter.acknowledge(receipt)
+        flags = "SELECT project_id FROM operations WHERE acknowledged = 1"
+        self.assertEqual(self.rows(flags), [(first.project_id,)])
+        # Around the dataclass, as no code of ATM does: the presenter goes by its own record
+        receipt = self.presenter.show(one)
+        object.__setattr__(receipt, "report", two)
+        self.refused(receipt)
+        object.__setattr__(receipt, "report", one)
+        self.refused(receipt)
+        lines = list(one.lines)
+        receipt = self.presenter.show(Report(lines))  # a list that is changed after the showing
+        lines[:] = two.lines
+        self.presenter.acknowledge(receipt)
+        self.assertEqual(self.rows(flags), [(first.project_id,)])
+        self.presenter.acknowledge(self.presenter.show(two))
+        self.assertEqual(self.rows(flags), [(first.project_id,), (second.project_id,)])
+
     def test_repeated(self):
         """A7. COMMIT saved but reported as an error, another window that was first, and the same receipt again."""
-        receipt = self.presenter.show(self.report(0, 1, 2))
+        report = self.report(0, 1, 2)
         real, before = self.store._db, self.rows("SELECT * FROM operations")
         self.store._db = Faulty(real, {1: "lost", 2: "saved"})
         for pending in (3, 0):
-            recent = dict(self.store.recent)
+            receipt, recent = self.presenter.show(report), dict(self.store.recent)
             self.assertRaises(sqlite3.OperationalError, self.presenter.acknowledge, receipt)
             self.assertEqual((self.pending(), self.store.recent), (pending, recent))
+            self.refused(receipt)  # R1-04: whatever the database says, it needs a new showing now
         self.store._db = real
-        size = self.path.read_bytes()
+        size, receipt = self.path.read_bytes(), self.presenter.show(report)
         for _ in range(2):
             self.presenter.acknowledge(receipt)
             self.assertEqual(self.store.recent, {})
@@ -353,6 +452,7 @@ class PresenterTest(OperationCase):
             moved.with_name("atm.db").write_bytes(moved.read_bytes())
             self.refused(receipt, ValueError)
             os.replace(moved, self.path)
+            receipt = self.presenter.show(self.report(0, 1, 2))
         self.assertEqual(self.pending(), 3)
         self.presenter.acknowledge(receipt)
         self.assertEqual(self.pending(), 0)

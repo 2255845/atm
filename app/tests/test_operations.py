@@ -53,10 +53,18 @@ class Faulty:
 
 
 class Display:
-    """A surface that shows what it is given, for a store without a window."""
+    """A surface that shows what it is given, for a store without a window. It notices every change, as the field does."""
 
     def __init__(self) -> None:
-        self.text, self.seen = "", True
+        self.count, self.text, self.seen = 0, "", True
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name in ("text", "seen"):
+            self.count += 1
+        super().__setattr__(name, value)
+
+    def changes(self) -> int:
+        return self.count
 
     def show(self, text: str, good: bool) -> None:
         self.text = text

@@ -1,6 +1,7 @@
 """The ATM window: python -B -m atm_app [database file]"""
 import argparse
 import contextlib
+import os
 import sys
 import tkinter as tk
 import traceback
@@ -11,10 +12,10 @@ from pathlib import Path
 from tkinter import font, messagebox, ttk
 
 from .model import TRANSITIONS, Event, Kind, Operation, Phase, Project, Snapshot, State, Status, Task
-from .presenter import Line, Receipt, Report, safe
+from .presenter import DisplayError, Line, Receipt, Report, safe
 from .service import Service
-from .store import (Migration, NeedsMigration, NeedsRecovery, Outcome, Store, create_database, exists, message,
-                    migrate_database, old_copies, recover_database)
+from .store import (STUCK, Migration, NeedsMigration, NeedsRecovery, OpenOperation, Outcome, Publication, Store,
+                    create_database, exists, message, migrate_database, old_copies, recover_database, write_notice)
 
 BANNER = "SIMULATION ONLY \N{EM DASH} NO REAL AGENTS OR PROVIDER ACCOUNTS ARE CONNECTED."
 DEFAULT_DATABASE = Path(__file__).resolve().parent.parent / "data" / "atm.db"
@@ -39,6 +40,8 @@ MIGRATE = ("База:\n{path}\n\nОна создана прежней верси
 COPIES = ("Рядом уже есть копии, сделанные раньше: {names}. Возможно, прошлое обновление было прервано. ATM их не "
           "открывал и не проверял.\n\n")
 COPY = "Копия прежней базы:\n{done.backup}\n{checked} Сейчас: {done.copy.value}."
+COPY_UNCERTAIN = ("Копия прежней базы могла быть создана, но точно это не известно:\n{done.backup}\n{checked} "
+                  "Файл с этим именем сейчас: {done.copy.value}.")
 MIGRATED = "База обновлена. Проектов: {}, задач: {}, событий: {}.\n\n{copy}\n\nATM её не удалит и не изменит."
 CLOSE_FAILED = "\n\nНо при обновлении была ошибка: {problems}.\n\nATM сейчас закроется. Запустите его снова."
 MIGRATION_FAILED = ("База:\n{path}\n\nНЕ ОБНОВЛЕНА. Проверено: в ней ничего не изменилось. Причина: {problems}.\n\n{copy}\n\n"
@@ -176,10 +179,26 @@ class Screen:
 
     def __init__(self, root: tk.Tk, field: tk.Text) -> None:
         self.root, self.field = root, field
+        self.count = 0
+        root.bind("<Unmap>", self.hidden, add="+")  # withdrawn or minimized
+
+    def hidden(self, event: tk.Event) -> None:
+        if event.widget is self.root:
+            self.count += 1
 
     def show(self, text: str, good: bool) -> None:
+        place = self.field.yview()[0] if self.field.get("1.0", "end-1c") == text else 0.0
         App.put(self.field, text)
         self.field.configure(bg="#e3f1e3" if good else "#f8d7d7", fg="#1d4d1d" if good else "#7a1212")
+        self.field.yview_moveto(place)  # the same text again: whoever is reading it stays where they are
+        self.field.edit_modified(False)
+
+    def changes(self) -> int:
+        """Tk keeps a flag for every change of the text, also for one that has been taken back."""
+        if self.field.edit_modified():
+            self.count += 1
+            self.field.edit_modified(False)
+        return self.count
 
     def read(self) -> str:
         return self.field.get("1.0", "end-1c")
@@ -240,12 +259,13 @@ def history_text(events: list[Event]) -> str:
 class App:
     def __init__(self, root: tk.Tk, service: Service, path: Path) -> None:
         self.root, self.service, self.store = root, service, service.store
-        # While locked, nothing may be written. Only the end of reload() unlocks, after a complete refresh
+        # While locked, nothing may be written. Only the ends of reload() and confirm() unlock, after the complete
+        # report has been on the visible screen and its results have been marked as seen
         self.locked = True
+        self.waiting = False  # everything is drawn, and only the visible window is missing
         self.blocked: Operation | None = None  # left open by another window or an earlier run
         self.busy = False  # a write or a refresh is running; Tk must not start another refresh inside it
         self.report = Report.plain("Создайте первый проект.")
-        self.receipt: Receipt | None = None  # for this report, once it is completely on the visible screen
         self.trouble = ""  # the error of the last action
         self.following = False  # the result of the last action has not been shown yet
         # What the message is about, by token. It stays until the user's next action, so that a refresh which only Tk
@@ -297,7 +317,7 @@ class App:
                 self.report = Report.plain("Выберите проект и задачу.")
             self.reload()
         self.started = True
-        root.bind("<Map>", lambda event: self.confirm() if event.widget is root else None)
+        root.bind("<Map>", lambda event: self.confirm() if event.widget is root else None, add="+")
         self.confirm()
 
     def build_projects(self, parent: tk.Misc) -> ttk.LabelFrame:
@@ -387,7 +407,6 @@ class App:
 
     def say(self, text: str, good: bool = True) -> None:
         """Show a message that takes the place of the report. DisplayError if it is not there completely."""
-        self.receipt = None
         self.presenter.show(Report.plain(text, good))
 
     def fail(self, error: BaseException) -> None:
@@ -397,6 +416,7 @@ class App:
         self.show_failure(error)
 
     def show_failure(self, error: BaseException) -> None:
+        self.waiting = False  # there is nothing on the screen that only had to become visible
         self.blank()
         if self.report.saved:
             text = (f"{self.report.text}\nНо экран обновить не удалось: {describe(error)}. "
@@ -454,12 +474,13 @@ class App:
     def reload(self) -> bool:
         """Show the database. The window stays locked unless every step succeeds, so unlocking comes last.
 
+        Returns whether everything is drawn. If the window is hidden, it waits, locked, for confirm().
         First the operations of this window are settled: a retry must not be possible before the answer is exact.
         """
         if self.busy:
             return False
         self.locked = self.busy = True
-        self.failed = False
+        self.failed = self.waiting = False
         try:
             self.store.settle()
             # An outcome whose start was not saved never existed, and the store has dropped it
@@ -483,10 +504,9 @@ class App:
             self.draw(shown)
             self.wanted = selected
             self.root.title(TITLE)  # a failure may have been reported there
-            self.receipt = self.presenter.show(self.report)  # an error if a part of it is missing on the screen
+            receipt = self.presenter.show(self.report)  # an error if a part of it is missing on the screen
             self.enable(shown)
-            if self.failed:
-                raise RuntimeError("во время обновления произошла ошибка окна")
+            self.conclude(receipt)
         except Exception as error:
             log(error)
             self.show_failure(error)
@@ -494,30 +514,47 @@ class App:
         finally:
             self.busy = False
         self.following, self.inputs, self.noticed = False, (), None
-        self.locked = False
-        self.confirm()
+        self.locked = self.waiting
         return True
 
     def confirm(self) -> None:
-        """Mark the results as seen, if the report about them is on the visible screen.
-
-        If the window was hidden, it is shown now, and a report that is not complete locks the window. If only the
-        marking fails, the database keeps the results, and the next refresh or start shows them once more.
-        """
-        if not self.started or self.locked or self.busy or not self.root.winfo_viewable():
+        """The window has appeared, for the first time or again. Whatever was shown before that proves nothing now."""
+        if not self.started or self.busy or self.locked and not self.waiting or not self.root.winfo_viewable():
             return
-        if self.receipt is None:
-            try:
-                self.receipt = self.presenter.show(self.report)
-            except Exception as error:
-                return self.fail(error)
+        self.locked = self.busy = True
+        self.failed = self.waiting = False
         try:
-            tokens = {each.token for each in self.report.results}
-            if self.receipt and not tokens <= self.seen:
-                self.presenter.acknowledge(self.receipt)
-                self.seen |= tokens
+            self.conclude(self.presenter.show(self.report))
         except Exception as error:
-            log(error)
+            return self.fail(error)
+        finally:
+            self.busy = False
+        self.locked = self.waiting
+
+    def conclude(self, receipt: Receipt | None) -> None:
+        """The last step before the window is unlocked. An error means that it must stay locked.
+
+        The report must still be on the screen, as it was read back. Then its results are marked as seen. If only
+        that fails, in the database, the report was shown all the same: the window can be used, and the next refresh
+        or start shows the results once more. But not if the failed change is still open: then nothing can be written.
+        """
+        if self.failed:
+            raise RuntimeError("во время обновления произошла ошибка окна")
+        tokens = {each.token for each in self.report.results}
+        if receipt is None or not self.started:
+            self.waiting = True
+        elif tokens <= self.seen:
+            self.presenter.check(receipt)
+        else:
+            try:
+                self.presenter.acknowledge(receipt)
+                self.seen |= tokens
+            except DisplayError:
+                raise
+            except Exception as error:
+                log(error)
+                if self.store.stuck:
+                    raise OpenOperation(STUCK) from error
 
     def forget(self) -> None:
         """The user goes on, so the last message has done its work. What is not acknowledged comes back by itself."""
@@ -613,7 +650,9 @@ class App:
             else:
                 self.say("ОШИБКА: ничего не сделано, экран не обновлён. Сначала нажмите «Обновить».", False)
         except Exception as error:
-            log(error)
+            if self.locked:
+                return log(error)
+            self.fail(error)  # an incomplete message is no better than an incomplete report
 
     def create_project(self) -> None:
         name = self.project_name.get()
@@ -652,7 +691,8 @@ class AfterMigration(ValueError):
 
 def migration_text(path: Path, done: Migration) -> str:
     """The copy is never just called verified: the user also needs to know what it is now."""
-    copy = COPY.format(done=done, checked="Проверена до обновления." if done.verified else "Проверку НЕ прошла.")
+    copy = (COPY if done.publication is Publication.CONFIRMED else COPY_UNCERTAIN).format(
+        done=done, checked="Проверена до обновления." if done.verified else "Проверку НЕ прошла.")
     problems = "; ".join(done.problems) or "нет"
     if done.outcome is Outcome.SUCCESS:
         text = MIGRATED.format(*done.counts, copy=copy)
@@ -666,7 +706,7 @@ def finish_migration(root: tk.Tk, path: Path, done: Migration) -> Store | None:
     try:
         (messagebox.showinfo if fine else messagebox.showwarning)("ATM", text, parent=root)
         return Store(path) if fine else None
-    except Exception as error:
+    except BaseException as error:  # Ctrl+C too: the program ends, but not without this text
         log(error)
         raise AfterMigration(f"{text}\n\nПосле этого произошла ошибка: {describe(error)}") from error
 
@@ -696,6 +736,23 @@ def open_store(root: tk.Tk, path: Path) -> Store | None:
     return None
 
 
+def report_refusal(root: tk.Tk, path: Path, error: Exception) -> None:
+    """The last words of a start that has failed. What became of a migration must not get lost with the dialog."""
+    text = f"Не удалось открыть базу данных:\n{path}\n\n{describe(error)}"
+    with contextlib.suppress(Exception):  # there may be no console, and the dialog may fail as well
+        print(text, file=sys.stderr)
+    try:
+        messagebox.showerror("ATM", text, parent=root)
+    except BaseException as problem:
+        log(problem)
+        if isinstance(error, AfterMigration):
+            with contextlib.suppress(Exception):
+                write_notice(path.parent, os.stat(path.parent), text)
+    finally:
+        with contextlib.suppress(Exception):
+            root.destroy()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="atm_app", description="ATM: local application, simulation only.")
     parser.add_argument("database", type=Path, nargs="?", default=DEFAULT_DATABASE,
@@ -709,11 +766,7 @@ def main() -> None:
             path.parent.mkdir(mode=0o755, exist_ok=True)
         store = open_store(root, path)
     except Exception as error:
-        text = f"Не удалось открыть базу данных:\n{path}\n\n{describe(error)}"
-        with contextlib.suppress(Exception):  # there may be no console, and the dialog may fail as well
-            print(text, file=sys.stderr)
-        messagebox.showerror("ATM", text, parent=root)
-        root.destroy()
+        report_refusal(root, path, error)
         raise SystemExit(1)
     if store is None:
         return root.destroy()

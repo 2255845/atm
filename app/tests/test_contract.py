@@ -101,6 +101,10 @@ class PhaseTest(OperationCase):
                 self.assertRaises(OpenOperation, self.store.settle)
                 self.assertRaises(OpenOperation, self.store.snapshot)
                 self.assertRaises(OpenOperation, self.store.create_project, "Другой")
+                # R1-07: this connection still shows rows that are not saved, so it must not show any
+                for read in (self.store.projects, lambda: self.store.tasks(1), lambda: self.store.task(1),
+                             lambda: self.store.events(1)):
+                    self.assertRaises(OpenOperation, read)
                 self.assertEqual(self.store.recent, recent)
             self.store.close()
             self.restart()  # the database gives the answer
